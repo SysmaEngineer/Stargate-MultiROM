@@ -1,0 +1,196 @@
+name: Stargate Diagnostic 003
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    container: devkitpro/devkitarm
+    steps:
+      - name: Install build dependencies
+        run: |
+          apt-get update
+          apt-get install -y git python3 python3-pip p7zip-full
+          apt-get install -y libarchive13 || apt-get install -y libarchive13t64
+          python3 -m pip install --break-system-packages cryptography git+https://github.com/TuxSH/firmtool.git
+      - name: Download GodMode9 v2.2.3
+        run: |
+          git clone --branch v2.2.3 https://github.com/d0k3/GodMode9.git gm9
+          cd gm9
+          git rev-parse HEAD
+      - name: Apply diagnostic modification
+        working-directory: gm9
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('arm9/source/virtual/vcart.c')
+          old = '} else if (vdir->index == 8) { // gamecart info'
+          new = '} else if ((vdir->index == 8) && !(cdata->cart_type & CART_CTR)) { // gamecart info (skip CTR diagnostic)'
+          text = p.read_text()
+          assert text.count(old) == 1, 'Expected exactly one matching line; stopping.'
+          p.write_text(text.replace(old, new))
+
+          # Probe: use the known NTR startup state, then test a standard header read.
+          p = Path('arm9/source/gamecart/protocol.h')
+          text = p.read_text()
+          assert text.count('void Cart_Init(void);') == 1
+          p.write_text(text.replace('void Cart_Init(void);',
+              'void Cart_Init(void);\nvoid StargateProbeNtr(char* report, size_t report_size);'))
+
+          p = Path('arm9/source/gamecart/protocol.c')
+          text = p.read_text()
+          assert text.count('void Cart_Init(void)') == 1
+          probe = r'''/* Stargate Diagnostic 003: experimental read-only NTR probe.
+          * Runs outside NATIVE_FIRM. Normal power-off is required after this test.
+          */
+          static bool SG003_Transfer(u8 cmd, u32 flags, u32 words, u32* out, u32* received)
+          {
+              *received = 0;
+              u64 start = timer_start();
+              u32 spins = 0;
+              while (REG_NTRCARDROMCNT & NTRCARD_BUSY) {
+                  if (++spins >= 10000000u || timer_msec(start) >= 2000) return false;
+              }
+              REG_NTRCARDMCNT = NTRCARD_CR1_ENABLE | NTRCARD_CR1_IRQ;
+              for (u32 i = 0; i < 8; ++i) REG_NTRCARDCMD[i] = i ? 0 : cmd;
+              REG_NTRCARDROMCNT = flags | NTRCARD_ACTIVATE | NTRCARD_nRESET;
+              start = timer_start();
+              spins = 0;
+              for (;;) {
+                  u32 status = REG_NTRCARDROMCNT;
+                  if (status & NTRCARD_DATA_READY) {
+                      u32 data = REG_NTRCARDFIFO;
+                      if (*received >= words) return false;
+                      if (out) out[*received] = data;
+                      ++*received;
+                  }
+                  if (!(status & NTRCARD_BUSY)) break;
+                  if (++spins >= 10000000u || timer_msec(start) >= 2000) return false;
+              }
+              return *received == words;
+          }
+
+          void StargateProbeNtr(char* report, size_t report_size)
+          {
+              u32 count = 0, before = 0, after = 0, header[128] = {0};
+              char title[13] = {0}, code[5] = {0};
+              if (REG_CARDSTATUS & 1) {
+                  snprintf(report, report_size, "No cartridge detected.");
+                  return;
+              }
+              /* Same slot startup sequence as ResetCardSlot, with a bounded wait. */
+              REG_CARDCYCLES0 = 0x1988;
+              REG_CARDCYCLES1 = 0x264C;
+              REG_CARDSTATUS = 3u << 2;
+              u64 start = timer_start();
+              u32 spins = 0;
+              while (REG_CARDSTATUS != 0) {
+                  if (++spins >= 10000000u || timer_msec(start) >= 2000) {
+                      snprintf(report, report_size, "Slot power-off timeout.");
+                      return;
+                  }
+              }
+              wait_msec(2);
+              REG_CARDSTATUS = 1u << 2;
+              wait_msec(20);
+              REG_CARDSTATUS = 2u << 2;
+              wait_msec(54);
+              REG_CARDCTL = 0;
+              REG_NTRCARDMCNT = NTRCARD_CR1_ENABLE | NTRCARD_CR1_IRQ;
+              REG_NTRCARDROMCNT = NTRCARD_nRESET;
+              wait_msec(240);
+              if (!SG003_Transfer(0x9F, NTRCARD_CLK_SLOW | NTRCARD_BLK_SIZE(5) |
+                      NTRCARD_DELAY2(0x18), 2048, NULL, &count)) {
+                  snprintf(report, report_size, "Dummy failed: %lu/2048 words", (unsigned long)count);
+                  return;
+              }
+              if (!SG003_Transfer(0x90, NTRCARD_PAGESIZE_4, 1, &before, &count)) {
+                  snprintf(report, report_size, "Initial ID failed: %lu/1 words", (unsigned long)count);
+                  return;
+              }
+              if (!(before & 0x10000000u) || before == 0xFFFFFFFFu) {
+                  snprintf(report, report_size, "Initial ID: %08lX\nNot CTR. Probe skipped.", (unsigned long)before);
+                  return;
+              }
+              bool header_ok = SG003_Transfer(0x00, NTRCARD_CLK_SLOW | NTRCARD_PAGESIZE_512 |
+                  NTRCARD_DELAY1(0x1FFF) | NTRCARD_DELAY2(0x3F), 128, header, &count);
+              if (!header_ok) {
+                  snprintf(report, report_size, "Before: %08lX\nHeader failed: %lu/128 words",
+                      (unsigned long)before, (unsigned long)count);
+                  return;
+              }
+              u8* b = (u8*)header;
+              for (u32 i = 0; i < 12; ++i) title[i] = (b[i] >= 32 && b[i] <= 126) ? b[i] : '.';
+              for (u32 i = 0; i < 4; ++i) code[i] = (b[12+i] >= 32 && b[12+i] <= 126) ? b[12+i] : '.';
+              if (!SG003_Transfer(0x90, NTRCARD_PAGESIZE_4, 1, &after, &count)) {
+                  snprintf(report, report_size, "Before: %08lX\nHeader: %s / %s\nFinal ID failed: %lu/1",
+                      (unsigned long)before, title, code, (unsigned long)count);
+                  return;
+              }
+              snprintf(report, report_size, "Before: %08lX\nAfter: %08lX\nHeader: %s / %s",
+                  (unsigned long)before, (unsigned long)after, title, code);
+          }
+
+          '''
+          # The raw C string is indented to fit YAML, not the C source.
+          p.write_text(text.replace('void Cart_Init(void)', probe + 'void Cart_Init(void)'))
+
+          p = Path('arm9/source/godmode.c')
+          old = '        if ((pad_state & BUTTON_A) && (curr_entry->type != T_FILE) && (curr_entry->type != T_DOTDOT)) { // for dirs'
+          new = """        if ((pad_state & BUTTON_A) && switched && !*current_path &&
+              strncmp(curr_entry->path, "C:", 2) == 0) {
+              if (ShowPrompt(true, "%s", "Stargate Diagnostic 003\\nReinitialize GAMECART?")) {
+                  u32 cart_id = InitVCartDrive();
+                  char typestr[16] = {0};
+                  GetVCartTypeString(typestr);
+                  GetDirContents(current_dir, current_path);
+                  cursor = 0;
+                  scroll = 0;
+                  if (cart_id)
+                      ShowPrompt(false, "GAMECART refreshed.\\nMode/ID: %s", typestr);
+                  else
+                      ShowPrompt(false, "%s", "GAMECART initialization failed.");
+              }
+          } else if ((pad_state & BUTTON_A) && (curr_entry->type != T_FILE) && (curr_entry->type != T_DOTDOT)) { // for dirs"""
+          text = p.read_text()
+          assert text.count(old) == 1, 'Expected exactly one navigation hook; stopping.'
+          assert text.count('#include "gamecart.h"') == 1
+          text = text.replace('#include "gamecart.h"', '#include "gamecart.h"\n#include "protocol.h"')
+          # R+A opens a choice. The original refresh remains the first option.
+          new = new.replace('    if (ShowPrompt(true, "%s", "Stargate Diagnostic 003\\nReinitialize GAMECART?")) {',
+              r'''              const char* sg_options[] = { "Refresh GAMECART", "Probe NTR (then power off)" };
+                        u32 sg_choice = ShowSelectPrompt(2, sg_options, "%s", "Stargate Diagnostic 003");
+                        if (sg_choice == 2) {
+                            if (ShowPrompt(true, "%s", "Use test card only.\nRun NTR header probe?\nConsole powers off after result.")) {
+                                char report[256] = {0};
+                                StargateProbeNtr(report, sizeof(report));
+                                ShowPrompt(false, "%s\n\nA: Power off", report);
+                                exit_mode = GODMODE_EXIT_POWEROFF;
+                                break;
+                            }
+                        } else if ((sg_choice == 1) && ShowPrompt(true, "%s", "Reinitialize GAMECART?")) {''')
+          assert 'StargateProbeNtr(report' in new, 'Probe menu insertion failed.'
+          p.write_text(text.replace(old, new))
+          PY
+          git diff --check
+          git diff
+      - name: Build experimental payload
+        working-directory: gm9
+        run: |
+          make firm -j2
+          mkdir -p ../artifact
+          cp output/GodMode9.firm ../artifact/StargateDiagnostic-003.firm
+          git diff > ../artifact/source-change.patch
+          cd ../artifact
+          sha256sum StargateDiagnostic-003.firm > SHA256SUMS.txt
+      - name: Upload diagnostic payload
+        uses: actions/upload-artifact@v4
+        with:
+          name: StargateDiagnostic-003
+          path: artifact/
+          if-no-files-found: error
