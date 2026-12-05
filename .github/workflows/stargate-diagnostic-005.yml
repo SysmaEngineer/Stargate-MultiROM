@@ -1,0 +1,128 @@
+              u64 start = timer_start();
+              u32 spins = 0;
+              while (REG_CARDSTATUS != 0) {
+                  if (++spins >= 10000000u || timer_msec(start) >= 2000) {
+                      snprintf(report, report_size, "Slot power-off timeout.");
+                      return;
+                  }
+              }
+              wait_msec(2);
+              REG_CARDSTATUS = 1u << 2;
+              wait_msec(20);
+              REG_CARDSTATUS = 2u << 2;
+              wait_msec(54);
+              REG_CARDCTL = 0;
+              REG_NTRCARDMCNT = NTRCARD_CR1_ENABLE | NTRCARD_CR1_IRQ;
+              REG_NTRCARDROMCNT = NTRCARD_nRESET;
+              wait_msec(240);
+              if (!SG004_Transfer(0x9F, NTRCARD_CLK_SLOW | NTRCARD_BLK_SIZE(5) |
+                      NTRCARD_DELAY2(0x18), 2048, NULL, &count)) {
+                  snprintf(report, report_size, "Dummy failed: %lu/2048 words", (unsigned long)count);
+                  return;
+              }
+              if (!SG004_Transfer(0x90, NTRCARD_PAGESIZE_4, 1, &before, &count)) {
+                  snprintf(report, report_size, "Initial ID failed: %lu/1 words", (unsigned long)count);
+                  return;
+              }
+              if (before != 0x00001FC2u && before != 0x9000FEC2u && before != 0x90007FC2u) {
+                  snprintf(report, report_size, "Initial ID: %08lX\nUnexpected test ID. Skipped.", (unsigned long)before);
+                  return;
+              }
+              bool header_ok = SG004_Transfer(0x00, NTRCARD_CLK_SLOW | NTRCARD_PAGESIZE_512 |
+                  NTRCARD_DELAY1(0x1FFF) | NTRCARD_DELAY2(0x3F), 128, header, &count);
+              if (!header_ok) {
+                  snprintf(report, report_size, "Before: %08lX\nHeader failed: %lu/128 words",
+                      (unsigned long)before, (unsigned long)count);
+                  return;
+              }
+              u8* b = (u8*)header;
+              for (u32 i = 0; i < 12; ++i) title[i] = (b[i] >= 32 && b[i] <= 126) ? b[i] : '.';
+              for (u32 i = 0; i < 4; ++i) code[i] = (b[12+i] >= 32 && b[12+i] <= 126) ? b[12+i] : '.';
+              if (!SG004_Transfer(0x90, NTRCARD_PAGESIZE_4, 1, &after, &count)) {
+                  snprintf(report, report_size, "Before: %08lX\nHeader: %s / %s\nFinal ID failed: %lu/1",
+                      (unsigned long)before, title, code, (unsigned long)count);
+                  return;
+              }
+              bool crc1 = SG004_HeaderCrc(header);
+              bool second_ok = SG004_Transfer(0x00, NTRCARD_CLK_SLOW | NTRCARD_PAGESIZE_512 |
+                  NTRCARD_DELAY1(0x1FFF) | NTRCARD_DELAY2(0x3F), 128, second, &count);
+              if (!second_ok) {
+                  snprintf(report, report_size,
+                      "ID1: %08lX\nID2: %08lX\nH1: %s / %s\nH1 CRC: %s\nH2 failed: %lu/128",
+                      (unsigned long)before, (unsigned long)after, title, code,
+                      crc1 ? "OK" : "BAD", (unsigned long)count);
+                  return;
+              }
+              bool same = true;
+              for (u32 i = 0; i < 128; ++i) if (header[i] != second[i]) same = false;
+              if (test_sd) {
+                  if (!same || !crc1 || !SG004_HeaderCrc(second) ||
+                      code[0] != 'A' || code[1] != 'L' || code[2] != 'X' || code[3] != 'X') {
+                      snprintf(report, report_size, "NTR header guard failed.\nSD probe skipped.");
+                      return;
+                  }
+                  SG005_ProbeSd(report, report_size, before, after);
+                  return;
+              }
+              snprintf(report, report_size,
+                  "ID1: %08lX\nID2: %08lX\nH1: %s / %s\nCRC H1/H2: %s/%s\nH2: %s (512 B)",
+                  (unsigned long)before, (unsigned long)after, title, code,
+                  crc1 ? "OK" : "BAD", SG004_HeaderCrc(second) ? "OK" : "BAD",
+                  same ? "MATCH" : "DIFFERENT");
+          }
+
+          '''
+          # The raw C string is indented to fit YAML, not the C source.
+          p.write_text(text.replace('void Cart_Init(void)', probe + 'void Cart_Init(void)'))
+
+          p = Path('arm9/source/godmode.c')
+          old = '        if ((pad_state & BUTTON_A) && (curr_entry->type != T_FILE) && (curr_entry->type != T_DOTDOT)) { // for dirs'
+          new = """        if ((pad_state & BUTTON_A) && switched && !*current_path &&
+              strncmp(curr_entry->path, "C:", 2) == 0) {
+              if (ShowPrompt(true, "%s", "Stargate Diagnostic 005\\nReinitialize GAMECART?")) {
+                  u32 cart_id = InitVCartDrive();
+                  char typestr[16] = {0};
+                  GetVCartTypeString(typestr);
+                  GetDirContents(current_dir, current_path);
+                  cursor = 0;
+                  scroll = 0;
+                  if (cart_id)
+                      ShowPrompt(false, "GAMECART refreshed.\\nMode/ID: %s", typestr);
+                  else
+                      ShowPrompt(false, "%s", "GAMECART initialization failed.");
+              }
+          } else if ((pad_state & BUTTON_A) && (curr_entry->type != T_FILE) && (curr_entry->type != T_DOTDOT)) { // for dirs"""
+          text = p.read_text()
+          assert text.count(old) == 1, 'Expected exactly one navigation hook; stopping.'
+          assert text.count('#include "gamecart.h"') == 1
+          text = text.replace('#include "gamecart.h"', '#include "gamecart.h"\n#include "protocol.h"')
+          # R+A opens a choice. The original refresh remains the first option.
+          new = new.replace('    if (ShowPrompt(true, "%s", "Stargate Diagnostic 005\\nReinitialize GAMECART?")) {',
+              r'''              const char* sg_options[] = { "Refresh GAMECART", "Compare NTR headers (power off)", "Read SD LBA0 (power off)" };
+                        u32 sg_choice = ShowSelectPrompt(3, sg_options, "%s", "Stargate Diagnostic 005");
+                        if (sg_choice == 2 || sg_choice == 3) {
+                            if (ShowPrompt(true, "%s", sg_choice == 3 ? "Use backed-up test card only.\nRead SD sector 0 (plain NTR)?\nConsole powers off after result." : "Use test card only.\nCompare two NTR headers?\nConsole powers off after result.")) {
+                                char report[256] = {0};
+                                StargateProbeNtr(report, sizeof(report), sg_choice == 3);
+                                ShowPrompt(false, "%s\n\nA: Power off", report);
+                                exit_mode = GODMODE_EXIT_POWEROFF;
+                                break;
+                            }
+                        } else if ((sg_choice == 1) && ShowPrompt(true, "%s", "Reinitialize GAMECART?")) {''')
+          assert 'StargateProbeNtr(report' in new, 'Probe menu insertion failed.'
+          p.write_text(text.replace(old, new))
+          PY
+          git diff --check
+          git diff
+      - name: Build experimental payload
+        working-directory: gm9
+        run: |
+          make firm -j2
+          mkdir -p ../artifact
+          cp output/GodMode9.firm ../artifact/StargateDiagnostic-005.firm
+          git diff > ../artifact/source-change.patch
+          cd ../artifact
+          sha256sum StargateDiagnostic-005.firm > SHA256SUMS.txt
+      - name: Upload diagnostic payload
+        uses: actions/upload-artifact@v4
+        with:
