@@ -1,3 +1,163 @@
+name: Stargate Diagnostic 005
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    container: devkitpro/devkitarm
+    steps:
+      - name: Install build dependencies
+        run: |
+          apt-get update
+          apt-get install -y git python3 python3-pip p7zip-full
+          apt-get install -y libarchive13 || apt-get install -y libarchive13t64
+          python3 -m pip install --break-system-packages cryptography git+https://github.com/TuxSH/firmtool.git
+      - name: Download GodMode9 v2.2.3
+        run: |
+          git clone --branch v2.2.3 https://github.com/d0k3/GodMode9.git gm9
+          cd gm9
+          git rev-parse HEAD
+      - name: Apply diagnostic modification
+        working-directory: gm9
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('arm9/source/virtual/vcart.c')
+          old = '} else if (vdir->index == 8) { // gamecart info'
+          new = '} else if ((vdir->index == 8) && !(cdata->cart_type & CART_CTR)) { // gamecart info (skip CTR diagnostic)'
+          text = p.read_text()
+          assert text.count(old) == 1, 'Expected exactly one matching line; stopping.'
+          p.write_text(text.replace(old, new))
+
+          # Probe: use the known NTR startup state, then test a standard header read.
+          p = Path('arm9/source/gamecart/protocol.h')
+          text = p.read_text()
+          assert text.count('void Cart_Init(void);') == 1
+          p.write_text(text.replace('void Cart_Init(void);',
+              'void Cart_Init(void);\nvoid StargateProbeNtr(char* report, size_t report_size, bool test_sd);'))
+
+          p = Path('arm9/source/gamecart/protocol.c')
+          text = p.read_text()
+          assert text.count('void Cart_Init(void)') == 1
+          probe = r'''/* Stargate Diagnostic 005: experimental read-only NTR probe.
+          * Runs outside NATIVE_FIRM. Normal power-off is required after this test.
+          */
+          static bool SG004_Transfer(u8 cmd, u32 flags, u32 words, u32* out, u32* received)
+          {
+              *received = 0;
+              u64 start = timer_start();
+              u32 spins = 0;
+              while (REG_NTRCARDROMCNT & NTRCARD_BUSY) {
+                  if (++spins >= 10000000u || timer_msec(start) >= 2000) return false;
+              }
+              REG_NTRCARDMCNT = NTRCARD_CR1_ENABLE | NTRCARD_CR1_IRQ;
+              for (u32 i = 0; i < 8; ++i) REG_NTRCARDCMD[i] = i ? 0 : cmd;
+              REG_NTRCARDROMCNT = flags | NTRCARD_ACTIVATE | NTRCARD_nRESET;
+              start = timer_start();
+              spins = 0;
+              for (;;) {
+                  u32 status = REG_NTRCARDROMCNT;
+                  if (status & NTRCARD_DATA_READY) {
+                      u32 data = REG_NTRCARDFIFO;
+                      if (*received >= words) return false;
+                      if (out) out[*received] = data;
+                      ++*received;
+                  }
+                  if (!(status & NTRCARD_BUSY)) break;
+                  if (++spins >= 10000000u || timer_msec(start) >= 2000) return false;
+              }
+              return *received == words;
+          }
+
+          static bool SG004_HeaderCrc(const u32* header)
+          {
+              const u8* b = (const u8*)header;
+              u32 crc = 0xFFFFu;
+              for (u32 i = 0; i < 0x15Eu; ++i) {
+                  crc ^= b[i];
+                  for (u32 j = 0; j < 8; ++j)
+                      crc = (crc >> 1) ^ ((crc & 1u) ? 0xA001u : 0u);
+              }
+              return crc == ((u32)b[0x15E] | ((u32)b[0x15F] << 8));
+          }
+
+          /* Read-only LBA 0 probe. Original SG3D DLDI uses B9 (poll, LBA)
+           * then BA (512 bytes). Its KEY2 flags are intentionally omitted here:
+           * the previous header probe has not established a KEY2 data session.
+           * No other LBA, write opcode, or payload is sent. */
+          static bool SG005_ReadSector0(u32* sector, u32* status, u32* polls,
+                                         u32* received, const char** stage)
+          {
+              *status = 0xFFFFFFFFu;
+              *polls = 0;
+              *received = 0;
+              *stage = "B9";
+              u64 start = timer_start();
+              do {
+                  ++*polls;
+                  if (!SG004_Transfer(0xB9, NTRCARD_PAGESIZE_4, 1, status, received))
+                      return false;
+                  if (*status == 0) {
+                      *stage = "BA";
+                      return SG004_Transfer(0xBA, NTRCARD_PAGESIZE_512, 128, sector, received);
+                  }
+                  if (*status == 0xFFFFFFFFu) return false;
+                  wait_msec(10);
+              } while (*polls < 16 && timer_msec(start) < 2000);
+              return false;
+          }
+
+          static u32 SG005_Hash(const u32* sector)
+          {
+              const u8* b = (const u8*)sector;
+              u32 h = 2166136261u;
+              for (u32 i = 0; i < 512; ++i) h = (h ^ b[i]) * 16777619u;
+              return h;
+          }
+
+          static void SG005_ProbeSd(char* report, size_t report_size, u32 before, u32 after)
+          {
+              u32 sector[128] = {0}, status, polls, received;
+              const char* stage;
+              if (!SG005_ReadSector0(sector, &status, &polls, &received, &stage)) {
+                  snprintf(report, report_size,
+                      "ID1/2: %08lX/%08lX\nLBA0 failed: %s\nStatus: %08lX\nPolls: %lu; words: %lu",
+                      (unsigned long)before, (unsigned long)after, stage,
+                      (unsigned long)status, (unsigned long)polls, (unsigned long)received);
+                  return;
+              }
+              const u8* b = (const u8*)sector;
+              bool allzero = true, allff = true;
+              for (u32 i = 0; i < 512; ++i) {
+                  if (b[i] != 0) allzero = false;
+                  if (b[i] != 0xFF) allff = false;
+              }
+              snprintf(report, report_size,
+                  "ID1/2: %08lX/%08lX\nLBA0: 512 B; polls: %lu\nSig: %02X%02X; P1: %02X\nFirst: %02X %02X %02X %02X\nFNV32: %08lX\nData: %s",
+                  (unsigned long)before, (unsigned long)after, (unsigned long)polls,
+                  (unsigned)b[510], (unsigned)b[511], (unsigned)b[450],
+                  (unsigned)b[0], (unsigned)b[1], (unsigned)b[2], (unsigned)b[3],
+                  (unsigned long)SG005_Hash(sector), allzero ? "ALL ZERO" : allff ? "ALL FF" : "NONUNIFORM");
+          }
+
+          void StargateProbeNtr(char* report, size_t report_size, bool test_sd)
+          {
+              u32 count = 0, before = 0, after = 0, header[128] = {0}, second[128] = {0};
+              char title[13] = {0}, code[5] = {0};
+              if (REG_CARDSTATUS & 1) {
+                  snprintf(report, report_size, "No cartridge detected.");
+                  return;
+              }
+              /* Same slot startup sequence as ResetCardSlot, with a bounded wait. */
+              REG_CARDCYCLES0 = 0x1988;
+              REG_CARDCYCLES1 = 0x264C;
+              REG_CARDSTATUS = 3u << 2;
               u64 start = timer_start();
               u32 spins = 0;
               while (REG_CARDSTATUS != 0) {
@@ -126,3 +286,6 @@
       - name: Upload diagnostic payload
         uses: actions/upload-artifact@v4
         with:
+          name: StargateDiagnostic-005
+          path: artifact/
+          if-no-files-found: error
