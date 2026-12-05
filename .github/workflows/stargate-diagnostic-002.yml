@@ -1,0 +1,75 @@
+name: Stargate Diagnostic 002
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    container: devkitpro/devkitarm
+    steps:
+      - name: Install build dependencies
+        run: |
+          apt-get update
+          apt-get install -y git python3 python3-pip p7zip-full
+          apt-get install -y libarchive13 || apt-get install -y libarchive13t64
+          python3 -m pip install --break-system-packages cryptography git+https://github.com/TuxSH/firmtool.git
+      - name: Download GodMode9 v2.2.3
+        run: |
+          git clone --branch v2.2.3 https://github.com/d0k3/GodMode9.git gm9
+          cd gm9
+          git rev-parse HEAD
+      - name: Apply diagnostic modification
+        working-directory: gm9
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('arm9/source/virtual/vcart.c')
+          old = '} else if (vdir->index == 8) { // gamecart info'
+          new = '} else if ((vdir->index == 8) && !(cdata->cart_type & CART_CTR)) { // gamecart info (skip CTR diagnostic)'
+          text = p.read_text()
+          assert text.count(old) == 1, 'Expected exactly one matching line; stopping.'
+          p.write_text(text.replace(old, new))
+
+          p = Path('arm9/source/godmode.c')
+          old = '        if ((pad_state & BUTTON_A) && (curr_entry->type != T_FILE) && (curr_entry->type != T_DOTDOT)) { // for dirs'
+          new = """        if ((pad_state & BUTTON_A) && switched && !*current_path &&
+              strncmp(curr_entry->path, "C:", 2) == 0) {
+              if (ShowPrompt(true, "%s", "Stargate Diagnostic 002\\nReinitialize GAMECART?")) {
+                  u32 cart_id = InitVCartDrive();
+                  char typestr[16] = {0};
+                  GetVCartTypeString(typestr);
+                  GetDirContents(current_dir, current_path);
+                  cursor = 0;
+                  scroll = 0;
+                  if (cart_id)
+                      ShowPrompt(false, "GAMECART refreshed.\\nMode/ID: %s", typestr);
+                  else
+                      ShowPrompt(false, "%s", "GAMECART initialization failed.");
+              }
+          } else if ((pad_state & BUTTON_A) && (curr_entry->type != T_FILE) && (curr_entry->type != T_DOTDOT)) { // for dirs"""
+          text = p.read_text()
+          assert text.count(old) == 1, 'Expected exactly one navigation hook; stopping.'
+          p.write_text(text.replace(old, new))
+          PY
+          git diff --check
+          git diff
+      - name: Build experimental payload
+        working-directory: gm9
+        run: |
+          make firm -j2
+          mkdir -p ../artifact
+          cp output/GodMode9.firm ../artifact/StargateDiagnostic-002.firm
+          git diff > ../artifact/source-change.patch
+          cd ../artifact
+          sha256sum StargateDiagnostic-002.firm > SHA256SUMS.txt
+      - name: Upload diagnostic payload
+        uses: actions/upload-artifact@v4
+        with:
+          name: StargateDiagnostic-002
+          path: artifact/
+          if-no-files-found: error
