@@ -20,7 +20,7 @@ jobs:
           if ! command -v makerom >/dev/null; then
             git clone --depth 1 https://github.com/3DSGuy/Project_CTR.git /tmp/Project_CTR
             make -C /tmp/Project_CTR/makerom -j2
-            install -m 755 /tmp/Project_CTR/makerom/makerom /usr/local/bin/makerom
+            install -m 755 /tmp/Project_CTR/makerom/bin/makerom /usr/local/bin/makerom
           fi
           command -v makerom
           command -v firmtool
