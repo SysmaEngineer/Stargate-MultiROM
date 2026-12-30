@@ -181,11 +181,13 @@ jobs:
                       sgDrawPath(sgPaths[pos], 72);
                       Draw_DrawString(10, 176, COLOR_WHITE, "No gamecard changes made.");
                       Draw_DrawString(10, 200, COLOR_WHITE, "B: return to list");
+                      Draw_DrawString(10, 220, COLOR_WHITE, "L+R: screenshot");
                   } else if (detail) {
                       Draw_DrawString(10, 35, COLOR_WHITE, "Confirm selection preview:");
                       sgDrawPath(sgPaths[pos], 56);
                       Draw_DrawString(10, 176, COLOR_WHITE, "No gamecard changes will be made.");
                       Draw_DrawString(10, 200, COLOR_WHITE, "A: save preview   B: cancel");
+                      Draw_DrawString(10, 220, COLOR_WHITE, "L+R: screenshot");
                   } else {
                       Draw_DrawFormattedString(10, 30, COLOR_WHITE, "%u/%u  Skipped: %u", pos+1, count, skipped);
                       unsigned start = (pos / SG_PAGE_ROWS) * SG_PAGE_ROWS;
@@ -196,8 +198,9 @@ jobs:
                           snprintf(line, sizeof(line), "%c %.37s", i == pos ? '>' : ' ', name);
                           Draw_DrawString(10, 49 + (i-start)*16, COLOR_WHITE, line);
                       }
-                      Draw_DrawString(10, 190, COLOR_WHITE, "D-pad: browse | L/R: page");
+                      Draw_DrawString(10, 190, COLOR_WHITE, "Up/Down: browse | Left/Right: page");
                       Draw_DrawString(10, 207, COLOR_WHITE, "A: details   B: return");
+                      Draw_DrawString(10, 224, COLOR_WHITE, "L+R: screenshot");
                   }
                   Draw_FlushFramebuffer();
                   Draw_Unlock();
@@ -216,8 +219,8 @@ jobs:
                       if (key & KEY_A) detail = true;
                       else if (key & KEY_DOWN) pos = (pos+1) % count;
                       else if (key & KEY_UP) pos = (pos+count-1) % count;
-                      else if (key & KEY_R) pos = pos+SG_PAGE_ROWS < count ? pos+SG_PAGE_ROWS : count-1;
-                      else if (key & KEY_L) pos = pos >= SG_PAGE_ROWS ? pos-SG_PAGE_ROWS : 0;
+                      else if (key & KEY_RIGHT) pos = pos+SG_PAGE_ROWS < count ? pos+SG_PAGE_ROWS : count-1;
+                      else if (key & KEY_LEFT) pos = pos >= SG_PAGE_ROWS ? pos-SG_PAGE_ROWS : 0;
                   }
               }
           }
@@ -239,6 +242,28 @@ jobs:
           extra = Path('/tmp/stargate-selector.c').read_text()
           src = src[:root] + extra + '\n' + src[root:]
           path.write_text(src)
+
+          # Enable upstream's optional screenshot-of-Rosalina feature.
+          # Restrict the shoulder chord to an active menu on New-model hardware.
+          menu_path = Path('sysmodules/rosalina/source/menu.c')
+          menu_src = menu_path.read_text()
+          macro = r'(?m)^([ \t]*)//[ \t]*(#define[ \t]+ROSALINA_MENU_SELF_SCREENSHOT\b[^\n]*)$'
+          menu_src, n = re.subn(macro, r'\1\2', menu_src)
+          assert n == 1, 'Expected one disabled native screenshot feature.'
+          ref_decl = 'static s32 menuRefCount = 0;'
+          hook = 'void scanInputHook(void)'
+          assert menu_src.count(ref_decl) == 1 and menu_src.count(hook) == 1
+          # Move the existing definition earlier so the input hook can guard the capture.
+          menu_src = menu_src.replace(ref_decl, '', 1)
+          menu_src = menu_src.replace(hook, ref_decl + '\n\n' + hook, 1)
+          old_combo = 'KEY_L | KEY_DUP | KEY_SELECT'
+          assert menu_src.count(old_combo) == 1, 'Unexpected native screenshot chord.'
+          menu_src = menu_src.replace(old_combo, 'KEY_L | KEY_R', 1)
+          old_condition = 'if ((hidKeysHeld() & selfScreenshotCombo) == selfScreenshotCombo && (hidKeysDown() & selfScreenshotCombo) != 0)'
+          new_condition = 'if (isN3DS && menuRefCount > 0 && !menuShouldExit &&\n        (hidKeysHeld() & selfScreenshotCombo) == selfScreenshotCombo && (hidKeysDown() & selfScreenshotCombo) != 0)'
+          assert menu_src.count(old_condition) == 1, 'Unexpected native screenshot input hook.'
+          menu_src = menu_src.replace(old_condition, new_condition, 1)
+          menu_path.write_text(menu_src)
           PY_PATCH
           git diff --check
           git diff
