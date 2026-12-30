@@ -256,7 +256,26 @@ jobs:
           fi
           git diff > ../artifact/source-change.patch
           git rev-parse HEAD > ../artifact/upstream-commit.txt
-          cp LICENSE.txt ../artifact/LICENSE.txt
+          # Preserve tracked license notices without assuming a particular filename.
+          python3 - <<'PY_LICENSE'
+          from pathlib import Path
+          import shutil
+          import subprocess
+          paths = subprocess.check_output(['git', 'ls-files', '-z']).split(b'\0')
+          found = 0
+          for raw in paths:
+              if not raw:
+                  continue
+              path = Path(raw.decode('utf-8', errors='surrogateescape'))
+              if path.name.lower().startswith(('license', 'copying')) and path.is_file():
+                  dest = Path('../artifact/licenses') / path
+                  dest.parent.mkdir(parents=True, exist_ok=True)
+                  shutil.copy2(path, dest)
+                  found += 1
+          print(f'License notices copied: {found}')
+          if not found:
+              print('Warning: no LICENSE/COPYING file found; see upstream commit and source patch.')
+          PY_LICENSE
           cd ../artifact
           sha256sum boot.firm > SHA256SUMS.txt
           printf '%s\n' '/3d mahjongg.3ds' '/OTRO.3ds' > stargate-catalog-example.txt
