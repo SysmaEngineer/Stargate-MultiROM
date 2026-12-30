@@ -1,0 +1,268 @@
+name: Stargate MultiROM HOME 001
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    container: devkitpro/devkitarm
+    steps:
+      - name: Install build dependencies
+        run: |
+          apt-get update
+          apt-get install -y git python3 python3-pip build-essential pkg-config libssl-dev libyaml-dev
+          python3 -m pip install --break-system-packages git+https://github.com/TuxSH/firmtool.git
+          if ! command -v makerom >/dev/null; then
+            git clone --depth 1 https://github.com/3DSGuy/Project_CTR.git /tmp/Project_CTR
+            make -C /tmp/Project_CTR/makerom -j2
+            install -m 755 /tmp/Project_CTR/makerom/makerom /usr/local/bin/makerom
+          fi
+          command -v makerom
+          command -v firmtool
+      - name: Download Luma3DS v13.5
+        run: |
+          git clone --recursive --branch v13.5 https://github.com/LumaTeam/Luma3DS.git luma
+          cd luma
+          git rev-parse HEAD
+      - name: Add read-only gamecard selector preview to Rosalina
+        working-directory: luma
+        run: |
+          cat > /tmp/stargate-selector.c <<'C_SOURCE'
+          // Stargate MultiROM HOME prototype 001 - catalogue and selection preview only.
+          // No gamecard access, no mode changes, no NAND writes.
+          #include <string.h>
+          #include <stdio.h>
+          
+          #define SG_CAT_MAX_BYTES 16384
+          #define SG_MAX_ENTRIES 64
+          #define SG_PATH_MAX 255
+          #define SG_PAGE_ROWS 8
+          #define SG_CATALOG "/luma/stargate-catalog.txt"
+          #define SG_PREVIEW "/luma/stargate-preview.txt"
+          
+          static char sgCatalog[SG_CAT_MAX_BYTES + 1];
+          static const char *sgPaths[SG_MAX_ENTRIES];
+          
+          static bool sgValidPath(const char *path)
+          {
+              size_t n = strlen(path);
+              if (n < 6 || n > SG_PATH_MAX || path[0] != '/') return false;
+              if (path[n-4] != '.' || (path[n-3] != '3') ||
+                  (path[n-2] != 'd' && path[n-2] != 'D') ||
+                  (path[n-1] != 's' && path[n-1] != 'S')) return false;
+              const char *component = path + 1;
+              for (const char *c = component; ; ++c) {
+                  unsigned char ch = (unsigned char)*c;
+                  if (ch == '/' || ch == 0) {
+                      size_t len = c - component;
+                      if (!len || (len == 1 && component[0] == '.') ||
+                          (len == 2 && component[0] == '.' && component[1] == '.')) return false;
+                      if (!ch) break;
+                      component = c + 1;
+                  } else if (ch < 32 || ch > 126 || strchr("\\:*?\"<>|", ch)) {
+                      return false;
+                  }
+              }
+              return true;
+          }
+          
+          static Result sgReadCatalog(unsigned *count, unsigned *skipped)
+          {
+              *count = *skipped = 0;
+              FS_Archive archive;
+              Handle file = 0;
+              Result r = FSUSER_OpenArchive(&archive, ARCHIVE_SDMC, fsMakePath(PATH_EMPTY, ""));
+              if (R_FAILED(r)) return r;
+              r = FSUSER_OpenFile(&file, archive, fsMakePath(PATH_ASCII, SG_CATALOG), FS_OPEN_READ, 0);
+              if (R_SUCCEEDED(r)) {
+                  u64 size = 0;
+                  u32 got = 0;
+                  r = FSFILE_GetSize(file, &size);
+                  if (R_SUCCEEDED(r) && size > SG_CAT_MAX_BYTES) r = -2;
+                  if (R_SUCCEEDED(r)) {
+                      r = FSFILE_Read(file, &got, 0, sgCatalog, (u32)size);
+                      if (R_SUCCEEDED(r) && got != size) r = -3;
+                      if (R_SUCCEEDED(r) && memchr(sgCatalog, 0, got)) r = -4;
+                  }
+                  FSFILE_Close(file);
+                  if (R_SUCCEEDED(r)) {
+                      sgCatalog[got] = '\0';
+                      char *p = sgCatalog;
+                      while (*p) {
+                          char *end = strchr(p, '\n');
+                          if (end) *end = '\0';
+                          size_t len = strlen(p);
+                          if (len && p[len-1] == '\r') p[len-1] = '\0';
+                          if (*p) {
+                              if (sgValidPath(p) && *count < SG_MAX_ENTRIES) sgPaths[(*count)++] = p;
+                              else ++*skipped;
+                          }
+                          if (!end) break;
+                          p = end + 1;
+                      }
+                  }
+              }
+              FSUSER_CloseArchive(archive);
+              return r;
+          }
+          
+          static Result sgSavePreview(const char *path)
+          {
+              FS_Archive archive;
+              Handle file = 0;
+              char data[SG_PATH_MAX + 2];
+              int n = snprintf(data, sizeof(data), "%s\n", path);
+              if (n <= 0 || n >= (int)sizeof(data)) return -5;
+              Result r = FSUSER_OpenArchive(&archive, ARCHIVE_SDMC, fsMakePath(PATH_EMPTY, ""));
+              if (R_FAILED(r)) return r;
+              r = FSUSER_OpenFile(&file, archive, fsMakePath(PATH_ASCII, SG_PREVIEW),
+                                  FS_OPEN_WRITE | FS_OPEN_CREATE, 0);
+              if (R_SUCCEEDED(r)) {
+                  u32 written = 0;
+                  r = FSFILE_SetSize(file, (u64)n);
+                  if (R_SUCCEEDED(r)) {
+                      r = FSFILE_Write(file, &written, 0, data, (u32)n, FS_WRITE_FLUSH);
+                      if (R_SUCCEEDED(r) && written != (u32)n) r = -6;
+                  }
+                  Result closeResult = FSFILE_Close(file);
+                  if (R_SUCCEEDED(r) && R_FAILED(closeResult)) r = closeResult;
+              }
+              FSUSER_CloseArchive(archive);
+              return r;
+          }
+          
+          static void sgDrawPath(const char *path, unsigned y)
+          {
+              char line[39];
+              size_t len = strlen(path);
+              for (size_t i = 0; i < len; i += 38) {
+                  size_t n = len - i;
+                  if (n > 38) n = 38;
+                  memcpy(line, path + i, n);
+                  line[n] = '\0';
+                  Draw_DrawString(10, y, COLOR_WHITE, line);
+                  y += 13;
+              }
+          }
+          
+          static void RosalinaMenu_StargatePrototype(void)
+          {
+              unsigned count = 0, skipped = 0, pos = 0;
+              Result r = sgReadCatalog(&count, &skipped);
+              if (R_FAILED(r) || !count) {
+                  Draw_Lock();
+                  Draw_ClearFramebuffer();
+                  Draw_DrawString(10, 10, COLOR_TITLE, "Stargate MultiROM 001");
+                  Draw_DrawString(10, 38, COLOR_WHITE, "Catalogue unavailable or empty.");
+                  Draw_DrawString(10, 56, COLOR_WHITE, SG_CATALOG);
+                  Draw_DrawFormattedString(10, 76, COLOR_WHITE, "Result: 0x%08lx", (unsigned long)r);
+                  Draw_DrawFormattedString(10, 94, COLOR_WHITE, "Skipped: %u", skipped);
+                  Draw_DrawString(10, 200, COLOR_WHITE, "B: return");
+                  Draw_FlushFramebuffer();
+                  Draw_Unlock();
+                  while (!menuShouldExit && !(waitInputWithTimeout(1000) & KEY_B)) {}
+                  return;
+              }
+              bool detail = false, saved = false;
+              Result saveResult = 0;
+              while (!menuShouldExit) {
+                  Draw_Lock();
+                  Draw_ClearFramebuffer();
+                  Draw_DrawString(10, 10, COLOR_TITLE, "Stargate MultiROM 001");
+                  if (saved) {
+                      Draw_DrawString(10, 36, COLOR_WHITE, R_SUCCEEDED(saveResult) ?
+                                      "Selection preview saved." : "Could not save selection preview.");
+                      Draw_DrawFormattedString(10, 54, COLOR_WHITE, "Result: 0x%08lx", (unsigned long)saveResult);
+                      sgDrawPath(sgPaths[pos], 72);
+                      Draw_DrawString(10, 176, COLOR_WHITE, "No gamecard changes made.");
+                      Draw_DrawString(10, 200, COLOR_WHITE, "B: return to list");
+                  } else if (detail) {
+                      Draw_DrawString(10, 35, COLOR_WHITE, "Confirm selection preview:");
+                      sgDrawPath(sgPaths[pos], 56);
+                      Draw_DrawString(10, 176, COLOR_WHITE, "No gamecard changes will be made.");
+                      Draw_DrawString(10, 200, COLOR_WHITE, "A: save preview   B: cancel");
+                  } else {
+                      Draw_DrawFormattedString(10, 30, COLOR_WHITE, "%u/%u  Skipped: %u", pos+1, count, skipped);
+                      unsigned start = (pos / SG_PAGE_ROWS) * SG_PAGE_ROWS;
+                      for (unsigned i = start; i < count && i < start+SG_PAGE_ROWS; ++i) {
+                          const char *name = strrchr(sgPaths[i], '/');
+                          if (name) ++name; else name = sgPaths[i];
+                          char line[42];
+                          snprintf(line, sizeof(line), "%c %.37s", i == pos ? '>' : ' ', name);
+                          Draw_DrawString(10, 49 + (i-start)*16, COLOR_WHITE, line);
+                      }
+                      Draw_DrawString(10, 190, COLOR_WHITE, "D-pad: browse | L/R: page");
+                      Draw_DrawString(10, 207, COLOR_WHITE, "A: details   B: return");
+                  }
+                  Draw_FlushFramebuffer();
+                  Draw_Unlock();
+                  u32 key = waitInputWithTimeout(1000);
+                  if (menuShouldExit) break;
+                  if (saved) {
+                      if (key & KEY_B) saved = detail = false;
+                  } else if (detail) {
+                      if (key & KEY_B) detail = false;
+                      else if (key & KEY_A) {
+                          saveResult = sgSavePreview(sgPaths[pos]);
+                          saved = true;
+                      }
+                  } else {
+                      if (key & KEY_B) break;
+                      if (key & KEY_A) detail = true;
+                      else if (key & KEY_DOWN) pos = (pos+1) % count;
+                      else if (key & KEY_UP) pos = (pos+count-1) % count;
+                      else if (key & KEY_R) pos = pos+SG_PAGE_ROWS < count ? pos+SG_PAGE_ROWS : count-1;
+                      else if (key & KEY_L) pos = pos >= SG_PAGE_ROWS ? pos-SG_PAGE_ROWS : 0;
+                  }
+              }
+          }
+          C_SOURCE
+          python3 - <<'PY_PATCH'
+          from pathlib import Path
+          import re
+          path = Path('sysmodules/rosalina/source/menus.c')
+          src = path.read_text()
+          pattern = r'\bMenu\s+rosalinaMenu\s*=\s*\{'
+          matches = list(re.finditer(pattern, src))
+          assert len(matches) == 1, 'Rosalina root menu not found exactly once.'
+          root = matches[0].start()
+          anchor = re.search(r'\{\s*"Take screenshot"\s*,\s*METHOD\s*,', src[root:])
+          assert anchor, 'Expected menu item not found; stopping without patch.'
+          idx = root + anchor.start()
+          item = '{ "Stargate MultiROM...", METHOD, .method = &RosalinaMenu_StargatePrototype },\n    '
+          src = src[:idx] + item + src[idx:]
+          extra = Path('/tmp/stargate-selector.c').read_text()
+          src = src[:root] + extra + '\n' + src[root:]
+          path.write_text(src)
+          PY_PATCH
+          git diff --check
+          git diff
+      - name: Build Luma3DS (SD-only experiment)
+        working-directory: luma
+        run: |
+          make -j2
+          mkdir -p ../artifact
+          if [ -f out/boot.firm ]; then
+            cp out/boot.firm ../artifact/boot.firm
+          elif [ -f boot.firm ]; then
+            cp boot.firm ../artifact/boot.firm
+          else
+            echo 'boot.firm not found'; exit 1
+          fi
+          git diff > ../artifact/source-change.patch
+          git rev-parse HEAD > ../artifact/upstream-commit.txt
+          cp LICENSE.txt ../artifact/LICENSE.txt
+          cd ../artifact
+          sha256sum boot.firm > SHA256SUMS.txt
+          printf '%s\n' '/3d mahjongg.3ds' '/OTRO.3ds' > stargate-catalog-example.txt
+      - name: Upload experimental build
+        uses: actions/upload-artifact@v4
+        with:
+          name: StargateMultiROM-HOME-001
+          path: artifact/
+          if-no-files-found: error
