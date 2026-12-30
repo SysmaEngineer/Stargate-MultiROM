@@ -1,0 +1,1422 @@
+name: Stargate MultiROM HOME 002
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build_home:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    container: devkitpro/devkitarm
+    steps:
+      - name: Install build dependencies
+        run: |
+          apt-get update
+          apt-get install -y git python3 python3-pip build-essential pkg-config libssl-dev libyaml-dev
+          python3 -m pip install --break-system-packages git+https://github.com/TuxSH/firmtool.git
+          if ! command -v makerom >/dev/null; then
+            git clone --depth 1 https://github.com/3DSGuy/Project_CTR.git /tmp/Project_CTR
+            make -C /tmp/Project_CTR/makerom -j2
+            install -m 755 /tmp/Project_CTR/makerom/bin/makerom /usr/local/bin/makerom
+          fi
+          command -v makerom
+          command -v firmtool
+      - name: Download Luma3DS v13.5
+        run: |
+          git clone --recursive --branch v13.5 https://github.com/LumaTeam/Luma3DS.git luma
+          cd luma
+          git rev-parse HEAD
+      - name: Add read-only gamecard selector preview to Rosalina
+        working-directory: luma
+        run: |
+          cat > /tmp/stargate-selector.c <<'C_SOURCE'
+          // Stargate MultiROM HOME prototype 001 - catalogue and selection preview only.
+          // No gamecard access, no mode changes, no NAND writes.
+          #include <string.h>
+          #include <stdio.h>
+          
+          #define SG_CAT_MAX_BYTES 16384
+          #define SG_MAX_ENTRIES 64
+          #define SG_PATH_MAX 255
+          #define SG_PAGE_ROWS 8
+          #define SG_CATALOG "/luma/stargate-catalog.txt"
+          #define SG_PREVIEW "/luma/stargate-preview.txt"
+          
+          static char sgCatalog[SG_CAT_MAX_BYTES + 1];
+          static const char *sgPaths[SG_MAX_ENTRIES];
+          
+          static bool sgValidPath(const char *path)
+          {
+              size_t n = strlen(path);
+              if (n < 6 || n > SG_PATH_MAX || path[0] != '/') return false;
+              if (path[n-4] != '.' || (path[n-3] != '3') ||
+                  (path[n-2] != 'd' && path[n-2] != 'D') ||
+                  (path[n-1] != 's' && path[n-1] != 'S')) return false;
+              const char *component = path + 1;
+              for (const char *c = component; ; ++c) {
+                  unsigned char ch = (unsigned char)*c;
+                  if (ch == '/' || ch == 0) {
+                      size_t len = c - component;
+                      if (!len || (len == 1 && component[0] == '.') ||
+                          (len == 2 && component[0] == '.' && component[1] == '.')) return false;
+                      if (!ch) break;
+                      component = c + 1;
+                  } else if (ch < 32 || ch > 126 || strchr("\\:*?\"<>|", ch)) {
+                      return false;
+                  }
+              }
+              return true;
+          }
+          
+          static Result sgReadCatalog(unsigned *count, unsigned *skipped)
+          {
+              *count = *skipped = 0;
+              FS_Archive archive;
+              Handle file = 0;
+              Result r = FSUSER_OpenArchive(&archive, ARCHIVE_SDMC, fsMakePath(PATH_EMPTY, ""));
+              if (R_FAILED(r)) return r;
+              r = FSUSER_OpenFile(&file, archive, fsMakePath(PATH_ASCII, SG_CATALOG), FS_OPEN_READ, 0);
+              if (R_SUCCEEDED(r)) {
+                  u64 size = 0;
+                  u32 got = 0;
+                  r = FSFILE_GetSize(file, &size);
+                  if (R_SUCCEEDED(r) && size > SG_CAT_MAX_BYTES) r = -2;
+                  if (R_SUCCEEDED(r)) {
+                      r = FSFILE_Read(file, &got, 0, sgCatalog, (u32)size);
+                      if (R_SUCCEEDED(r) && got != size) r = -3;
+                      if (R_SUCCEEDED(r) && memchr(sgCatalog, 0, got)) r = -4;
+                  }
+                  FSFILE_Close(file);
+                  if (R_SUCCEEDED(r)) {
+                      sgCatalog[got] = '\0';
+                      char *p = sgCatalog;
+                      while (*p) {
+                          char *end = strchr(p, '\n');
+                          if (end) *end = '\0';
+                          size_t len = strlen(p);
+                          if (len && p[len-1] == '\r') p[len-1] = '\0';
+                          if (*p) {
+                              if (sgValidPath(p) && *count < SG_MAX_ENTRIES) sgPaths[(*count)++] = p;
+                              else ++*skipped;
+                          }
+                          if (!end) break;
+                          p = end + 1;
+                      }
+                  }
+              }
+              FSUSER_CloseArchive(archive);
+              return r;
+          }
+          
+          static Result sgSavePreview(const char *path)
+          {
+              FS_Archive archive;
+              Handle file = 0;
+              char data[SG_PATH_MAX + 2];
+              int n = snprintf(data, sizeof(data), "%s\n", path);
+              if (n <= 0 || n >= (int)sizeof(data)) return -5;
+              Result r = FSUSER_OpenArchive(&archive, ARCHIVE_SDMC, fsMakePath(PATH_EMPTY, ""));
+              if (R_FAILED(r)) return r;
+              r = FSUSER_OpenFile(&file, archive, fsMakePath(PATH_ASCII, SG_PREVIEW),
+                                  FS_OPEN_WRITE | FS_OPEN_CREATE, 0);
+              if (R_SUCCEEDED(r)) {
+                  u32 written = 0;
+                  r = FSFILE_SetSize(file, (u64)n);
+                  if (R_SUCCEEDED(r)) {
+                      r = FSFILE_Write(file, &written, 0, data, (u32)n, FS_WRITE_FLUSH);
+                      if (R_SUCCEEDED(r) && written != (u32)n) r = -6;
+                  }
+                  Result closeResult = FSFILE_Close(file);
+                  if (R_SUCCEEDED(r) && R_FAILED(closeResult)) r = closeResult;
+              }
+              FSUSER_CloseArchive(archive);
+              return r;
+          }
+          
+          static void sgDrawPath(const char *path, unsigned y)
+          {
+              char line[39];
+              size_t len = strlen(path);
+              for (size_t i = 0; i < len; i += 38) {
+                  size_t n = len - i;
+                  if (n > 38) n = 38;
+                  memcpy(line, path + i, n);
+                  line[n] = '\0';
+                  Draw_DrawString(10, y, COLOR_WHITE, line);
+                  y += 13;
+              }
+          }
+          
+          static void RosalinaMenu_StargatePrototype(void)
+          {
+              unsigned count = 0, skipped = 0, pos = 0;
+              Result r = sgReadCatalog(&count, &skipped);
+              if (R_FAILED(r) || !count) {
+                  Draw_Lock();
+                  Draw_ClearFramebuffer();
+                  Draw_DrawString(10, 10, COLOR_TITLE, "Stargate MultiROM 002");
+                  Draw_DrawString(10, 38, COLOR_WHITE, "Catalogue unavailable or empty.");
+                  Draw_DrawString(10, 56, COLOR_WHITE, SG_CATALOG);
+                  Draw_DrawFormattedString(10, 76, COLOR_WHITE, "Result: 0x%08lx", (unsigned long)r);
+                  Draw_DrawFormattedString(10, 94, COLOR_WHITE, "Skipped: %u", skipped);
+                  Draw_DrawString(10, 200, COLOR_WHITE, "B: return");
+                  Draw_FlushFramebuffer();
+                  Draw_Unlock();
+                  while (!menuShouldExit && !(waitInputWithTimeout(1000) & KEY_B)) {}
+                  return;
+              }
+              bool detail = false, saved = false;
+              Result saveResult = 0;
+              while (!menuShouldExit) {
+                  Draw_Lock();
+                  Draw_ClearFramebuffer();
+                  Draw_DrawString(10, 10, COLOR_TITLE, "Stargate MultiROM 002");
+                  if (saved) {
+                      Draw_DrawString(10, 36, COLOR_WHITE, R_SUCCEEDED(saveResult) ?
+                                      "Selection preview saved." : "Could not save selection preview.");
+                      Draw_DrawFormattedString(10, 54, COLOR_WHITE, "Result: 0x%08lx", (unsigned long)saveResult);
+                      sgDrawPath(sgPaths[pos], 72);
+                      Draw_DrawString(10, 176, COLOR_WHITE, "No gamecard changes made.");
+                      Draw_DrawString(10, 200, COLOR_WHITE, "B: return to list");
+                      Draw_DrawString(10, 220, COLOR_WHITE, "L+R: screenshot");
+                  } else if (detail) {
+                      Draw_DrawString(10, 35, COLOR_WHITE, "Confirm selection preview:");
+                      sgDrawPath(sgPaths[pos], 56);
+                      Draw_DrawString(10, 176, COLOR_WHITE, "No gamecard changes will be made.");
+                      Draw_DrawString(10, 200, COLOR_WHITE, "A: save preview   B: cancel");
+                      Draw_DrawString(10, 220, COLOR_WHITE, "L+R: screenshot");
+                  } else {
+                      Draw_DrawFormattedString(10, 30, COLOR_WHITE, "%u/%u  Skipped: %u", pos+1, count, skipped);
+                      unsigned start = (pos / SG_PAGE_ROWS) * SG_PAGE_ROWS;
+                      for (unsigned i = start; i < count && i < start+SG_PAGE_ROWS; ++i) {
+                          const char *name = strrchr(sgPaths[i], '/');
+                          if (name) ++name; else name = sgPaths[i];
+                          char line[42];
+                          snprintf(line, sizeof(line), "%c %.37s", i == pos ? '>' : ' ', name);
+                          Draw_DrawString(10, 49 + (i-start)*16, COLOR_WHITE, line);
+                      }
+                      Draw_DrawString(10, 190, COLOR_WHITE, "Up/Down: browse | Left/Right: page");
+                      Draw_DrawString(10, 207, COLOR_WHITE, "A: details   B: return");
+                      Draw_DrawString(10, 224, COLOR_WHITE, "L+R: screenshot");
+                  }
+                  Draw_FlushFramebuffer();
+                  Draw_Unlock();
+                  u32 key = waitInputWithTimeout(1000);
+                  if (menuShouldExit) break;
+                  if (saved) {
+                      if (key & KEY_B) saved = detail = false;
+                  } else if (detail) {
+                      if (key & KEY_B) detail = false;
+                      else if (key & KEY_A) {
+                          saveResult = sgSavePreview(sgPaths[pos]);
+                          saved = true;
+                      }
+                  } else {
+                      if (key & KEY_B) break;
+                      if (key & KEY_A) detail = true;
+                      else if (key & KEY_DOWN) pos = (pos+1) % count;
+                      else if (key & KEY_UP) pos = (pos+count-1) % count;
+                      else if (key & KEY_RIGHT) pos = pos+SG_PAGE_ROWS < count ? pos+SG_PAGE_ROWS : count-1;
+                      else if (key & KEY_LEFT) pos = pos >= SG_PAGE_ROWS ? pos-SG_PAGE_ROWS : 0;
+                  }
+              }
+          }
+          C_SOURCE
+          python3 - <<'PY_PATCH'
+          from pathlib import Path
+          import re
+          path = Path('sysmodules/rosalina/source/menus.c')
+          src = path.read_text()
+          pattern = r'\bMenu\s+rosalinaMenu\s*=\s*\{'
+          matches = list(re.finditer(pattern, src))
+          assert len(matches) == 1, 'Rosalina root menu not found exactly once.'
+          root = matches[0].start()
+          anchor = re.search(r'\{\s*"Take screenshot"\s*,\s*METHOD\s*,', src[root:])
+          assert anchor, 'Expected menu item not found; stopping without patch.'
+          idx = root + anchor.start()
+          item = '{ "Stargate MultiROM...", METHOD, .method = &RosalinaMenu_StargatePrototype },\n    '
+          src = src[:idx] + item + src[idx:]
+          extra = Path('/tmp/stargate-selector.c').read_text()
+          src = src[:root] + extra + '\n' + src[root:]
+          # Correct the native menu screenshot header/data offset (64 bytes).
+          # Restrict this change to the self-screenshot helper.
+          start = src.index('static Result menuWriteSelfScreenshot(')
+          stop = src.index('void menuTakeSelfScreenshot(', start)
+          helper = src[start:stop]
+          helper, changed = re.subn(r'\b54\b', '64', helper)
+          assert changed == 3, f'Unexpected screenshot helper layout: {changed} offsets'
+          src = src[:start] + helper + src[stop:]
+          path.write_text(src)
+
+          # Enable upstream's optional screenshot-of-Rosalina feature.
+          # Restrict the shoulder chord to an active menu on New-model hardware.
+          menu_path = Path('sysmodules/rosalina/source/menu.c')
+          menu_src = menu_path.read_text()
+          macro = r'(?m)^([ \t]*)//[ \t]*(#define[ \t]+ROSALINA_MENU_SELF_SCREENSHOT\b[^\n]*)$'
+          menu_src, n = re.subn(macro, r'\1\2', menu_src)
+          assert n == 1, 'Expected one disabled native screenshot feature.'
+          ref_decl = 'static s32 menuRefCount = 0;'
+          hook = 'void scanInputHook(void)'
+          assert menu_src.count(ref_decl) == 1 and menu_src.count(hook) == 1
+          # Move the existing definition earlier so the input hook can guard the capture.
+          menu_src = menu_src.replace(ref_decl, '', 1)
+          menu_src = menu_src.replace(hook, ref_decl + '\n\n' + hook, 1)
+          old_combo = 'KEY_L | KEY_DUP | KEY_SELECT'
+          assert menu_src.count(old_combo) == 1, 'Unexpected native screenshot chord.'
+          menu_src = menu_src.replace(old_combo, 'KEY_L | KEY_R', 1)
+          old_condition = 'if ((hidKeysHeld() & selfScreenshotCombo) == selfScreenshotCombo && (hidKeysDown() & selfScreenshotCombo) != 0)'
+          new_condition = 'if (isN3DS && menuRefCount > 0 && !menuShouldExit &&\n        (hidKeysHeld() & selfScreenshotCombo) == selfScreenshotCombo && (hidKeysDown() & selfScreenshotCombo) != 0)'
+          assert menu_src.count(old_condition) == 1, 'Unexpected native screenshot input hook.'
+          menu_src = menu_src.replace(old_condition, new_condition, 1)
+          menu_path.write_text(menu_src)
+          PY_PATCH
+          git diff --check
+          git diff
+      - name: Build Luma3DS (SD-only experiment)
+        working-directory: luma
+        run: |
+          make -j2
+          mkdir -p ../artifact
+          if [ -f out/boot.firm ]; then
+            cp out/boot.firm ../artifact/boot.firm
+          elif [ -f boot.firm ]; then
+            cp boot.firm ../artifact/boot.firm
+          else
+            echo 'boot.firm not found'; exit 1
+          fi
+          git diff > ../artifact/source-change.patch
+          git rev-parse HEAD > ../artifact/upstream-commit.txt
+          # Preserve tracked license notices without assuming a particular filename.
+          python3 - <<'PY_LICENSE'
+          from pathlib import Path
+          import shutil
+          import subprocess
+          paths = subprocess.check_output(['git', 'ls-files', '-z']).split(b'\0')
+          found = 0
+          for raw in paths:
+              if not raw:
+                  continue
+              path = Path(raw.decode('utf-8', errors='surrogateescape'))
+              if path.name.lower().startswith(('license', 'copying')) and path.is_file():
+                  dest = Path('../artifact/licenses') / path
+                  dest.parent.mkdir(parents=True, exist_ok=True)
+                  shutil.copy2(path, dest)
+                  found += 1
+          print(f'License notices copied: {found}')
+          if not found:
+              print('Warning: no LICENSE/COPYING file found; see upstream commit and source patch.')
+          PY_LICENSE
+          cd ../artifact
+          sha256sum boot.firm > SHA256SUMS.txt
+          printf '%s\n' '/3d mahjongg.3ds' '/OTRO.3ds' > stargate-catalog-example.txt
+      - name: Upload experimental build
+        uses: actions/upload-artifact@v4
+        with:
+          name: StargateMultiROM-HOME-002-Luma
+          path: artifact/
+          if-no-files-found: error
+  build_bridge:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    container: devkitpro/devkitarm
+    steps:
+      - name: Install build dependencies
+        run: |
+          apt-get update
+          apt-get install -y git python3 python3-pip p7zip-full
+          apt-get install -y libarchive13 || apt-get install -y libarchive13t64
+          python3 -m pip install --break-system-packages cryptography git+https://github.com/TuxSH/firmtool.git
+      - name: Download GodMode9 v2.2.3
+        run: |
+          git clone --branch v2.2.3 https://github.com/d0k3/GodMode9.git gm9
+          cd gm9
+          git rev-parse HEAD
+      - name: Apply diagnostic modification
+        working-directory: gm9
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('arm9/source/virtual/vcart.c')
+          old = '} else if (vdir->index == 8) { // gamecart info'
+          new = '} else if ((vdir->index == 8) && !(cdata->cart_type & CART_CTR)) { // gamecart info (skip CTR diagnostic)'
+          text = p.read_text()
+          assert text.count(old) == 1, 'Expected exactly one matching line; stopping.'
+          p.write_text(text.replace(old, new))
+
+          # Guard the new probe with the cached, successfully initialized NTR cart.
+          p = Path('arm9/source/virtual/vcart.h')
+          text = p.read_text()
+          assert text.count('u32 InitVCartDrive(void);') == 1
+          p.write_text(text.replace('u32 InitVCartDrive(void);',
+              'u32 InitVCartDrive(void);\nbool StargateVCartIsTestNtr(void);'))
+          p = Path('arm9/source/virtual/vcart.c')
+          text = p.read_text()
+          assert text.count('bool ReadVCartDir(') == 1
+          p.write_text(text.replace('bool ReadVCartDir(',
+              'bool StargateVCartIsTestNtr(void) {\n'
+              '    return cart_init && cdata && cdata->cart_id == 0x00001FC2u &&\n'
+              '        (cdata->cart_type & CART_NTR) && !(cdata->cart_type & CART_CTR) &&\n'
+              '        memcmp(cdata->header + 0x0C, "ALXX", 4) == 0;\n}\n\nbool ReadVCartDir('))
+
+          # Add bounded root enumeration and FAT32 preflight without changing the proven handshake.
+          p = Path('arm9/source/gamecart/protocol.h')
+          text = p.read_text()
+          assert text.count('void Cart_Init(void);') == 1
+          p.write_text(text.replace('void Cart_Init(void);',
+              'void Cart_Init(void);\nu32 StargateListDir024(const char* path, char names[][256], bool dirs[32], char* report, size_t size);\nbool StargateWrapPath024(const char* path, char shown[272]);\nbool StargateHomePathValid002(const char* path);\nvoid StargateProbeSelect027(char* report, size_t size, char* extra, size_t esize, bool select, const char* name);'))
+
+          p = Path('arm9/source/gamecart/protocol.c')
+          text = p.read_text()
+          assert text.count('void Cart_Init(void)') == 1
+          probe = r'''
+          static bool SG008_TransferLba(u8 cmd, u32 lba, u32 flags, u32 words, u32* out, u32* received)
+          {
+              *received = 0;
+              u64 start = timer_start();
+              u32 spins = 0;
+              while (REG_NTRCARDROMCNT & NTRCARD_BUSY) {
+                  if (++spins >= 10000000u || timer_msec(start) >= 2000) return false;
+              }
+              /* Match DLDI AUX control for encrypted transfers. */
+              if (flags & NTRCARD_SEC_CMD)
+                  REG_NTRCARDMCNT = (REG_NTRCARDMCNT & ~0x6000u) | NTRCARD_CR1_ENABLE;
+              else
+                  REG_NTRCARDMCNT = NTRCARD_CR1_ENABLE | NTRCARD_CR1_IRQ;
+              REG_NTRCARDCMD[0] = cmd;
+              for (u32 i = 1; i < 8; ++i)
+                  REG_NTRCARDCMD[i] = (i <= 4) ? (u8)(lba >> (8 * (4 - i))) : 0;
+              REG_NTRCARDROMCNT = flags | NTRCARD_ACTIVATE | NTRCARD_nRESET;
+              start = timer_start();
+              spins = 0;
+              for (;;) {
+                  u32 status = REG_NTRCARDROMCNT;
+                  if (status & NTRCARD_DATA_READY) {
+                      u32 data = REG_NTRCARDFIFO;
+                      if (*received >= words) return false;
+                      if (out) out[*received] = data;
+                      ++*received;
+                  }
+                  if (!(status & NTRCARD_BUSY)) break;
+                  if (++spins >= 10000000u || timer_msec(start) >= 2000) return false;
+              }
+              return *received == words;
+          }
+
+          static bool SG004_Transfer(u8 cmd, u32 flags, u32 words, u32* out, u32* received)
+          {
+              return SG008_TransferLba(cmd, 0, flags, words, out, received);
+          }
+
+          static bool SG008_ReadSector(u32 lba, u32* sector, u32* status, u32* polls,
+                                         u32* received, const char** stage, u32 security)
+          {
+              *status = 0xFFFFFFFFu;
+              *polls = 0;
+              *received = 0;
+              *stage = "B9";
+              u64 start = timer_start();
+              do {
+                  ++*polls;
+                  if (!SG008_TransferLba(0xB9, lba, NTRCARD_PAGESIZE_4 | security, 1, status, received))
+                      return false;
+                  if (*status == 0) {
+                      *stage = "BA";
+                      return SG004_Transfer(0xBA, NTRCARD_PAGESIZE_512 | security, 128, sector, received);
+                  }
+                  /* Stock DLDI polls on any nonzero word. Keep the bounded
+                   * retry budget for KEY2 only; plain probe is unchanged. */
+                  if (*status == 0xFFFFFFFFu && !security) return false;
+                  wait_msec(10);
+              } while (*polls < 16 && timer_msec(start) < 2000);
+              return false;
+          }
+
+          static u32 SG005_Hash(const u32* sector)
+          {
+              const u8* b = (const u8*)sector;
+              u32 h = 2166136261u;
+              for (u32 i = 0; i < 512; ++i) h = (h ^ b[i]) * 16777619u;
+              return h;
+          }
+
+          static bool SG008_CheckSession(char* report, size_t report_size, u32* session_id)
+          {
+              if ((REG_CARDSTATUS & 1) || (REG_CARDCTL & 3) || CartID != 0x00001FC2u) {
+                  snprintf(report, report_size, "Active NTR session not confirmed.\nProbe skipped.");
+                  return false;
+              }
+              u32 id = 0, count = 0;
+              /* Standard data-mode ID check, not a header-mode reset. */
+              extern u32 ReadDataFlags;
+              u32 id_flags = ReadDataFlags & (NTRCARD_CLK_SLOW | NTRCARD_DELAY1(0x1FFF) |
+                  NTRCARD_DELAY2(0x3F) | NTRCARD_SEC_CMD | NTRCARD_SEC_EN | NTRCARD_SEC_DAT);
+              if (!SG004_Transfer(0xB8, NTRCARD_PAGESIZE_4 | id_flags, 1, &id, &count) || id != CartID) {
+                  snprintf(report, report_size, "Data ID: %08lX\nFlags: %08lX\nWords: %lu\nSD probe skipped.",
+                      (unsigned long)id, (unsigned long)id_flags, (unsigned long)count);
+                  return false;
+              }
+              *session_id = id;
+              return true;
+          }
+
+
+          typedef struct {
+              u32 value, words, end_ctrl;
+              int state; /* 0 not attempted, +1 exactly one word, -1 transport failure */
+          } SG017_Status;
+
+          /* ARM9 file offsets 0x19034 (B0), 0x18F50 (AD), 0x19344
+           * (the generic I/O function). Exact AUX and ROMCTRL values from kernel.
+           * No extra flag bits, no command or data encryption changes.
+           */
+          static SG017_Status SG017_OriginalQuery(u8 opcode)
+          {
+              SG017_Status r = { .value = 0xFFFFFFFFu, .state = -1 };
+              if (opcode != 0xB0 && opcode != 0xAD) return r;
+              u64 start = timer_start();
+              u32 spins = 0;
+              for (;;) {
+                  r.end_ctrl = REG_NTRCARDROMCNT;
+                  if (!(r.end_ctrl & NTRCARD_BUSY)) break;
+                  if (++spins >= 10000000u || timer_msec(start) >= 2000) return r;
+              }
+              /* Do not change bus routing, reset, key seed, or the cached identity. */
+              REG_NTRCARDMCNT = 0x8000u;
+              REG_NTRCARDCMD[0] = opcode;
+              for (u32 i = 1; i < 8; ++i) REG_NTRCARDCMD[i] = 0;
+              REG_NTRCARDROMCNT = 0xA7406000u;
+              start = timer_start();
+              spins = 0;
+              for (;;) {
+                  r.end_ctrl = REG_NTRCARDROMCNT;
+                  if (r.end_ctrl & NTRCARD_DATA_READY) {
+                      u32 v = REG_NTRCARDFIFO;
+                      ++r.words;
+                      if (r.words != 1) return r; /* stop further commands */
+                      r.value = v;
+                  }
+                  if (!(r.end_ctrl & NTRCARD_BUSY)) break;
+                  if (++spins >= 10000000u || timer_msec(start) >= 2000) return r;
+              }
+              r.state = (r.words == 1) ? 1 : -1;
+              return r;
+          }
+
+          static const char* SG017_State(int state)
+          {
+              return state == 1 ? "OK" : (state == 0 ? "SKIP" : "FAIL");
+          }
+
+          /* 027: Card1/Card2 capacity and original AF parameter, exact 018-026 transport.
+           * All preflight operations are read-only. AF/AC change cart selection.
+           * File offsets: 0x7098/0x70ac (params), 0x18eec (AF),
+           * 0x18e5c (AC), 0x19344 (transport). No ARM7 PM operation.
+           */
+          #define SG018_MAX_ROOT_SECTORS 64u
+
+          typedef struct {
+              u32 base, total, fat, fatsz, data, spc, clusters, root;
+          } SG018_Vol;
+          typedef struct {
+              u32 cluster, size, lba0hash, target_id, units;
+              u32 save_start, save_tail;
+              u8 af_mode;
+              bool is_card2;
+          } SG018_File;
+
+          static u32 SG018_LE16(const u8* b)
+          {
+              return (u32)b[0] | ((u32)b[1] << 8);
+          }
+          static u32 SG018_LE32(const u8* b)
+          {
+              return SG018_LE16(b) | (SG018_LE16(b+2) << 16);
+          }
+
+          static bool SG018_Sector(u32 lba, u32* buffer)
+          {
+              u32 status, polls, received;
+              const char* stage;
+              return SG008_ReadSector(lba, buffer, &status, &polls, &received, &stage,
+                  NTRCARD_SEC_CMD | NTRCARD_SEC_EN | NTRCARD_SEC_DAT);
+          }
+
+          static bool SG018_Bpb(const u8* b, u32 base, u32 limit, SG018_Vol* v)
+          {
+              u32 spc=b[13], reserved=SG018_LE16(b+14), nfat=b[16];
+              u32 total=SG018_LE16(b+19);
+              if (!total) total=SG018_LE32(b+32);
+              u32 fatsz=SG018_LE32(b+36);
+              u32 flags=SG018_LE16(b+40), root=SG018_LE32(b+44);
+              u32 active=(flags & 0x80u)?(flags & 15u):0u;
+              if (b[510]!=0x55 || b[511]!=0xAA || SG018_LE16(b+11)!=512 ||
+                  !spc || spc>128 || (spc & (spc-1)) || !reserved ||
+                  (nfat!=1 && nfat!=2) || active>=nfat ||
+                  SG018_LE16(b+17)!=0 || SG018_LE16(b+22)!=0 ||
+                  SG018_LE16(b+42)!=0 || !fatsz || !total ||
+                  (limit && total>limit) || (u64)base+total>0x100000000ull)
+                  return false;
+              u64 data=(u64)reserved+(u64)nfat*fatsz;
+              if (data>=total) return false;
+              u32 clusters=(u32)((total-data)/spc);
+              if (clusters<65525u || clusters>0x0FFFFFF5u ||
+                  (u64)fatsz*128u<(u64)clusters+2u ||
+                  root<2 || root>=clusters+2u || root>=0x0FFFFFF0u)
+                  return false;
+              v->base=base; v->total=total;
+              v->fat=base+reserved+active*fatsz;
+              v->fatsz=fatsz; v->data=base+(u32)data; v->spc=spc;
+              v->clusters=clusters; v->root=root;
+              return true;
+          }
+          static bool SG018_ClusterValid(const SG018_Vol* v, u32 cl)
+          {
+              return cl>=2u && cl<v->clusters+2u && cl<0x0FFFFFF0u;
+          }
+          static bool SG018_ClusterLba(const SG018_Vol* v, u32 cl, u32 i, u32* lba)
+          {
+              if (!SG018_ClusterValid(v,cl) || i>=v->spc) return false;
+              u64 x=(u64)v->data+(u64)(cl-2u)*v->spc+i;
+              if (x>0xFFFFFFFFu || x>=(u64)v->base+v->total) return false;
+              *lba=(u32)x;
+              return true;
+          }
+          /* Return next cluster, including an end marker, or fail. */
+          static bool SG018_Next(const SG018_Vol* v, u32 cl, u32* next)
+          {
+              u32 sec[128];
+              if (!SG018_ClusterValid(v,cl) || cl/128u>=v->fatsz ||
+                  !SG018_Sector(v->fat+cl/128u,sec)) return false;
+              *next=sec[cl%128u] & 0x0FFFFFFFu;
+              return *next>=0x0FFFFFF8u || SG018_ClusterValid(v,*next);
+          }
+
+          static bool SG018_OpenVolume(SG018_Vol* v, u32* hash)
+          {
+              u32 sec[128];
+              if (!SG018_Sector(0,sec)) return false;
+              *hash=SG005_Hash(sec);
+              const u8* b=(const u8*)sec;
+              if (SG018_Bpb(b,0,0,v)) return true;
+              if (b[510]!=0x55 || b[511]!=0xAA) return false;
+              /* Accept an ordinary FAT32 MBR, not GPT/exFAT or extended partitions.
+                 Copy candidates before the sector buffer is reused. */
+              u32 bases[4], sizes[4];
+              for (u32 i=0;i<4;++i) {
+                  const u8* p=b+446+16*i;
+                  bases[i]=(p[4]==0x0B || p[4]==0x0C)?SG018_LE32(p+8):0;
+                  sizes[i]=SG018_LE32(p+12);
+              }
+              for (u32 i=0;i<4;++i)
+                  if (bases[i] && sizes[i] && (u64)bases[i]+sizes[i]<=0x100000000ull &&
+                      SG018_Sector(bases[i],sec) &&
+                      SG018_Bpb((const u8*)sec,bases[i],sizes[i],v)) return true;
+              return false;
+          }
+
+          #define SG022_MAX_FILES 32u
+          #define SG022_MAX_NAME 255u
+          #define SG022_LFN_PARTS 20u
+          /* Keep the proven 021 short-name decoding as the fallback for
+             entries that have no associated LFN records. */
+          static bool SG021_NameChar(u8 c)
+          {
+              return (c>='A' && c<='Z') || (c>='0' && c<='9') || c=='_' || c=='-';
+          }
+
+          static bool SG021_EntryName(const u8* e, char name[13])
+          {
+              if (!e[0] || e[0]==0xE5 || (e[11]&0x18u) || memcmp(e+8,"3DS",3))
+                  return false;
+              u32 n=0;
+              while (n<8 && e[n]!=' ') {
+                  if (!SG021_NameChar(e[n])) return false;
+                  name[n]=(char)(((e[12]&0x08u) && e[n]>='A' && e[n]<='Z') ? e[n]+32 : e[n]);
+                  ++n;
+              }
+              if (!n) return false;
+              for (u32 j=n;j<8;++j)
+                  if (e[j]!=' ') return false;
+              memcpy(name+n,".3ds",5);
+              return true;
+          }
+
+          static u8 SG022_Upper(u8 c)
+          {
+              return (c>='a' && c<='z') ? (u8)(c-32) : c;
+          }
+
+          static bool SG022_EqualFold(const char* a, const char* b)
+          {
+              while (*a && *b && SG022_Upper((u8)*a)==SG022_Upper((u8)*b)) { ++a; ++b; }
+              return SG022_Upper((u8)*a)==SG022_Upper((u8)*b);
+          }
+
+          #define SG024_MAX_DEPTH 2u
+          #define SG024_MAX_DIRPATH 255u
+          #define SG024_MAX_PATH 255u
+
+          /* A component is 1..255 ASCII characters; filenames must end in .3ds.
+             Disallow traversal, separator and control characters. # is supported. */
+          static bool SG024_ComponentValid(const char* name, bool directory)
+          {
+              size_t n=strlen(name);
+              if (!n || n>SG022_MAX_NAME || name[0]=='.' || name[0]==' ' ||
+                  name[n-1]=='.' || name[n-1]==' ') return false;
+              if (!directory && (n<5 || !SG022_EqualFold(name+n-4,".3ds"))) return false;
+              for (size_t i=0;i<n;++i) {
+                  u8 c=(u8)name[i];
+                  if (!SG021_NameChar(SG022_Upper(c)) &&
+                      !strchr(" .()[]+,&!'#",(int)c)) return false;
+              }
+              return true;
+          }
+
+          /* Extract a slash-delimited component without ever accepting an empty one.
+             The caller separately enforces a maximum number of levels. */
+          static bool SG024_NextComponent(const char** cursor, char name[256], bool* more)
+          {
+              const char* p=*cursor;
+              if (!p || !*p) return false;
+              const char* slash=strchr(p,'/');
+              size_t n=slash?(size_t)(slash-p):strlen(p);
+              if (!n || n>SG022_MAX_NAME) return false;
+              memcpy(name,p,n); name[n]=0;
+              *more=slash!=NULL;
+              *cursor=slash?slash+1:p+n;
+              if (*more && !**cursor) return false;
+              return true;
+          }
+
+          /* Preserve the literal path; AF will encode it as UTF16LE, exactly as 022.
+             At most 255 ASCII bytes plus one UTF16 zero: exactly 512-byte AF. */
+          static bool SG024_PathValid(const char* path)
+          {
+              if (!path || path[0]!='/' || strlen(path)>SG024_MAX_PATH) return false;
+              const char* cursor=path+1;
+              char name[256];
+              bool more;
+              u32 depth=0;
+              do {
+                  if (!SG024_NextComponent(&cursor,name,&more) ||
+                      !SG024_ComponentValid(name,more)) return false;
+                  if (more && ++depth>SG024_MAX_DEPTH) return false;
+              } while (more);
+              return true;
+          }
+
+          bool StargateHomePathValid002(const char* path)
+          {
+              return SG024_PathValid(path);
+          }
+
+          /* Insert display-only line breaks, with room for all 255 chars + 7 breaks.
+             This buffer is NEVER used for actual path lookup or AF. */
+          bool StargateWrapPath024(const char* path, char shown[272])
+          {
+              if (!path || strlen(path)>SG024_MAX_PATH) {
+                  shown[0]=0;
+                  return false;
+              }
+              u32 out=0;
+              for (u32 i=0;path[i];++i) {
+                  if (i && (i%36u)==0) shown[out++]='\n';
+                  shown[out++]=path[i];
+              }
+              shown[out]=0;
+              return true;
+          }
+
+          static bool SG024_ShortDirName(const u8* e, char name[256])
+          {
+              u32 n=0, i=0;
+              while (i<8 && e[i]!=' ') {
+                  u8 c=e[i++];
+                  if (!SG021_NameChar(c) && c!='#') return false;
+                  name[n++]=(char)(((e[12]&0x08u) && c>='A' && c<='Z') ? c+32 : c);
+              }
+              if (!n) return false;
+              for (;i<8;++i) if (e[i]!=' ') return false;
+              if (e[8]!=' ') {
+                  name[n++]='.';
+                  i=8;
+                  while (i<11 && e[i]!=' ') {
+                      u8 c=e[i++];
+                      if (!SG021_NameChar(c) && c!='#') return false;
+                      name[n++]=(char)(((e[12]&0x10u) && c>='A' && c<='Z') ? c+32 : c);
+                  }
+              } else i=8;
+              for (;i<11;++i) if (e[i]!=' ') return false;
+              name[n]=0;
+              return SG024_ComponentValid(name,true);
+          }
+
+          typedef struct {
+              u16 units[13u*SG022_LFN_PARTS];
+              u8 checksum, total, next;
+              bool pending, valid;
+          } SG022_Lfn;
+
+          static u8 SG022_Checksum(const u8* sfn)
+          {
+              u8 sum=0;
+              for (u32 i=0;i<11;++i)
+                  sum=(u8)(((sum&1u)?0x80u:0u)+(sum>>1)+sfn[i]);
+              return sum;
+          }
+
+          /* LFN entries arrive highest ordinal first, then the short-name entry.
+             Keep state across sectors/clusters. Invalid chains are never aliased. */
+          static void SG022_LfnEntry(SG022_Lfn* l, const u8* e)
+          {
+              const u8 offsets[13]={1,3,5,7,9,14,16,18,20,22,24,28,30};
+              u8 ordinal=e[0]&0x1Fu;
+              if (e[0]&0x40u) {
+                  memset(l,0,sizeof(*l));
+                  l->pending=true;
+                  l->valid=true;
+                  l->total=ordinal;
+                  l->next=ordinal;
+                  l->checksum=e[13];
+              } else if (!l->pending) {
+                  l->pending=true;
+                  l->valid=false;
+              }
+              if (!l->valid || e[11]!=0x0Fu || e[12]!=0 || SG018_LE16(e+26)!=0 ||
+                  (e[0]&0xA0u) || !ordinal || ordinal>SG022_LFN_PARTS ||
+                  ordinal!=l->next || e[13]!=l->checksum) {
+                  l->valid=false;
+                  return;
+              }
+              for (u32 i=0;i<13;++i)
+                  l->units[(ordinal-1u)*13u+i]=(u16)SG018_LE16(e+offsets[i]);
+              --l->next;
+          }
+
+          static bool SG024_EntryName(const u8* e, const SG022_Lfn* l, char name[256], bool directory)
+          {
+              if (!l->pending) return directory ? SG024_ShortDirName(e,name) : SG021_EntryName(e,name);
+              if (!l->valid || l->next || SG022_Checksum(e)!=l->checksum) return false;
+              u32 n=0;
+              bool ended=false;
+              for (u32 i=0;i<(u32)l->total*13u;++i) {
+                  u16 c=l->units[i];
+                  if (ended) {
+                      if (c!=0xFFFFu) return false;
+                      continue;
+                  }
+                  if (!c) { ended=true; continue; }
+                  if (c<0x20u || c>0x7Eu || n>=SG022_MAX_NAME) return false;
+                  name[n++]=(char)c;
+              }
+              name[n]=0;
+              return SG024_ComponentValid(name,directory);
+          }
+
+          /* Enumerate a single directory or re-resolve one exact component. Do not
+             traverse unrelated folders, trust an alias or return incomplete lists. */
+          static bool SG024_ScanDir(const SG018_Vol* v, u32 start, char names[][256], bool* dirs,
+                                     u32* found, u32* skipped, const char* target, bool target_dir,
+                                     SG018_File* file)
+          {
+              u32 sec[128], cl=start, sectors=0, visited[SG018_MAX_ROOT_SECTORS], visits=0;
+              SG022_Lfn lfn={0};
+              bool matched=false;
+              *found=*skipped=0;
+              for (;;) {
+                  if (visits>=SG018_MAX_ROOT_SECTORS) return false;
+                  for (u32 z=0;z<visits;++z)
+                      if (visited[z]==cl) return false;
+                  visited[visits++]=cl;
+                  for (u32 i=0;i<v->spc;++i) {
+                      u32 lba;
+                      if (sectors++>=SG018_MAX_ROOT_SECTORS || !SG018_ClusterLba(v,cl,i,&lba) ||
+                          !SG018_Sector(lba,sec)) return false;
+                      const u8* b=(const u8*)sec;
+                      for (u32 j=0;j<512;j+=32) {
+                          const u8* e=b+j;
+                          if (!e[0]) return !target || matched;
+                          if (e[0]==0xE5) { memset(&lfn,0,sizeof(lfn)); continue; }
+                          if (e[11]==0x0F) { SG022_LfnEntry(&lfn,e); continue; }
+                          bool is_dir=(e[11]&0x10u)!=0;
+                          if (!(e[11]&0x08u) && e[0]!='.' &&
+                              (is_dir || !memcmp(e+8,"3DS",3))) {
+                              char name[256]={0};
+                              u32 cluster=((SG018_LE16(e+20)<<16)|SG018_LE16(e+26)) & 0x0FFFFFFFu;
+                              u32 size=SG018_LE32(e+28);
+                              if (!SG024_EntryName(e,&lfn,name,is_dir) || (!is_dir && size<5120u) ||
+                                  !SG018_ClusterValid(v,cluster)) {
+                                  ++*skipped;
+                              } else {
+                                  if (*found>=SG022_MAX_FILES) return false;
+                                  if (names) {
+                                      if (!dirs) return false;
+                                      for (u32 k=0;k<*found;++k)
+                                          if (SG022_EqualFold(names[k],name)) return false;
+                                      memcpy(names[*found],name,sizeof(name));
+                                      dirs[*found]=is_dir;
+                                  }
+                                  ++*found;
+                                  if (target && SG022_EqualFold(target,name)) {
+                                      if (matched || strcmp(target,name) || !file || is_dir!=target_dir)
+                                          return false;
+                                      file->cluster=cluster;
+                                      file->size=size;
+                                      matched=true;
+                                  }
+                              }
+                          }
+                          memset(&lfn,0,sizeof(lfn));
+                      }
+                  }
+                  u32 next;
+                  if (!SG018_Next(v,cl,&next)) return false;
+                  if (next>=0x0FFFFFF8u) return !target || matched;
+                  cl=next;
+              }
+          }
+
+          /* Re-resolve the exact directory path from FAT root at every list/preflight.
+             Track ancestors, rejecting directory loops as well as FAT chain loops. */
+          static bool SG024_ResolveDir(const SG018_Vol* v, const char* path, u32* cluster)
+          {
+              if (!path || path[0]!='/' || strlen(path)>SG024_MAX_DIRPATH) return false;
+              *cluster=v->root;
+              if (!path[1]) return true;
+              const char* cursor=path+1;
+              u32 depth=0, ancestors[SG024_MAX_DEPTH+1]={v->root};
+              bool more;
+              do {
+                  char name[256];
+                  SG018_File f={0};
+                  u32 found, skipped;
+                  if (depth>=SG024_MAX_DEPTH || !SG024_NextComponent(&cursor,name,&more) ||
+                      !SG024_ComponentValid(name,true) ||
+                      !SG024_ScanDir(v,*cluster,NULL,NULL,&found,&skipped,name,true,&f))
+                      return false;
+                  for (u32 i=0;i<=depth;++i)
+                      if (f.cluster==ancestors[i]) return false;
+                  ancestors[++depth]=f.cluster;
+                  *cluster=f.cluster;
+              } while (more);
+              return true;
+          }
+
+          u32 StargateListDir024(const char* path, char names[][256], bool dirs[32], char* report, size_t size)
+          {
+              u32 id, hash, found=0, skipped=0, cluster;
+              SG018_Vol v;
+              if (!SG008_CheckSession(report,size,&id)) return 0;
+              if (!SG018_OpenVolume(&v,&hash)) {
+                  snprintf(report,size,"FAT32 volume not confirmed.\nNo selection sent.");
+                  return 0;
+              }
+              if (!SG024_ResolveDir(&v,path,&cluster) ||
+                  !SG024_ScanDir(&v,cluster,names,dirs,&found,&skipped,NULL,false,NULL)) {
+                  snprintf(report,size,"Folder scan incomplete.\nI/O, FAT chain or scan limit.\nMax 64 sectors / 32 entries.\nNo selection sent.");
+                  return 0;
+              }
+              u32 folders=0;
+              for (u32 i=0;i<found;++i) if (dirs[i]) ++folders;
+              snprintf(report,size,"Folders: %lu\n.3ds files: %lu\nSkipped: %lu (name/invalid)\nNo selection sent.",
+                  (unsigned long)folders,(unsigned long)(found-folders),(unsigned long)skipped);
+              return found;
+          }
+
+          static bool SG018_Find(const SG018_Vol* v, SG018_File* f, const char* path)
+          {
+              if (!SG024_PathValid(path)) return false;
+              const char* slash=strrchr(path,'/');
+              char parent[256];
+              size_t len=(size_t)(slash-path);
+              if (!len) len=1; /* root */
+              if (len>=sizeof(parent)) return false;
+              memcpy(parent,path,len); parent[len]=0;
+              u32 cluster, found, skipped;
+              return SG024_ResolveDir(v,parent,&cluster) &&
+                  SG024_ScanDir(v,cluster,NULL,NULL,&found,&skipped,slash+1,false,f);
+          }
+
+          static bool SG018_FileSector(const SG018_Vol* v, const SG018_File* f, u32 index, u32* sec)
+          {
+              if ((u64)index*512u>=f->size || index>9) return false;
+              u32 cl=f->cluster, steps=index/v->spc;
+              for (u32 i=0;i<steps;++i) {
+                  u32 next;
+                  if (!SG018_Next(v,cl,&next) || !SG018_ClusterValid(v,next) || next==cl)
+                      return false;
+                  cl=next;
+              }
+              u32 lba;
+              return SG018_ClusterLba(v,cl,index%v->spc,&lba) && SG018_Sector(lba,sec);
+          }
+
+          /* _ds_menu.dat from user-provided Stargate Kernel 1.0:
+             SHA256 408e9120b7bd9a457e7dfec5e714e62d393beb3883e09912d263308fc57d6883
+             ARM9 Thumb function file offset 0x70ac reads chip at 0x1240.
+             For an unset chip ID it uses NCSD units at 0x104 and the 8-byte
+             entries beginning at file offset 0x495ac (RAM 0x020497fc).
+             With the Card1 marker FFFFFFFF at 0x200 it ORs the size code << 8
+             with 0x900000C2; otherwise it uses the Card2 base 0x980000AE.
+             Literal bases at 0x70f4 and 0x70f8. AF at 0x18eec sends ID LE.
+             Thumb 0x7098 derives AF mode from byte 0x1FE:
+             bit 0 clear -> 0; otherwise bits 1..2.
+             Caller 0x2344/0x234c passes mode in r1 and ID in r2, via
+             Thumb/ARM veneer 0x2c104 to AF 0x18eec (mode in cmd[3]).
+             Only the observed raw flags 00, 03 and 05 are admitted.
+             AF mode 02 is verify-only because the 026 hardware test froze
+             after selection. Card2 layout is validated separately before AF.
+             For Card1 retain 026 chip guard. For Card2 accept unset chip
+             (FFFFFFFF or 00000000) or an explicit ID equal to the derived ID.
+             Never write a ROM, FAT, or cartridge firmware. */
+          static bool SG027_Profile(u32 units, u32 flag, u32 card2, u32 chip, u32 file_size, u32* id, u8* af_mode)
+          {
+              static const struct {u32 units; u8 code;} table[]={
+                  {0x00040000u,0x7Fu}, /* 128 MiB */
+                  {0x00080000u,0xFFu}, /* 256 MiB */
+                  {0x00100000u,0xFEu}, /* 512 MiB */
+                  {0x00200000u,0xFAu}, /* 1 GiB */
+                  {0x00400000u,0xF8u}, /* 2 GiB */
+                  {0x00800000u,0xF0u}, /* 4 GiB nominal; FAT32 requires trim */
+              };
+              *id=0;
+              *af_mode=0;
+              bool is_card2=(card2!=0xFFFFFFFFu);
+              if ((flag!=0x00u && flag!=0x03u && flag!=0x05u) || file_size<5120u ||
+                  (u64)file_size>(u64)units*512u) return false;
+              if (!is_card2 && chip!=0xFFFFFFFFu) return false;
+              if (is_card2 && (card2<10u || (u64)card2*512u>=file_size)) return false;
+              for (u32 i=0;i<sizeof(table)/sizeof(table[0]);++i) {
+                  if (table[i].units==units) {
+                      u32 candidate=(is_card2?0x980000AEu:0x900000C2u) | ((u32)table[i].code<<8);
+                      if (is_card2 && chip!=0xFFFFFFFFu && chip!=0u && chip!=candidate)
+                          return false;
+                      *id=candidate;
+                      *af_mode=(flag&1u)?(u8)((flag>>1)&3u):0u;
+                      return true;
+                  }
+              }
+              return false;
+          }
+
+          /* NCSD offsets from https://www.3dbrew.org/wiki/NCSD.
+             Card2 uses a writable address in media units (0x200), alongside
+             NCSD media-type byte 0x18D and unit exponent 0x18E.
+             Check only logical layout bounds, not encrypted save contents,
+             FAT chain completeness, or the game's actual save requirement.
+             Require >=1 MiB physical tail for this cautious initial diagnostic. */
+          static const char* SG027_Card2Layout(const u8* h, u32 save_units, u32 file_size,
+                                               u32* save_start, u32* save_tail)
+          {
+              *save_start=0; *save_tail=0;
+              if (h[0x18D]!=2u) return "NCSD media type is not 02.";
+              if (h[0x18E]!=0u) return "Media unit is not 512 bytes.";
+              if (file_size&511u) return "File size not sector aligned.";
+              u64 start=(u64)save_units*512u;
+              u64 capacity=(u64)SG018_LE32(h+0x104)*512u;
+              if (save_units<10u || start>=file_size || start>=capacity ||
+                  (u64)file_size>capacity) return "Save start outside image.";
+              if ((u64)file_size-start<1048576u)
+                  return "Save tail below 1 MiB.";
+              /* Each nonempty partition must fit before the writable address.
+                 Require the application partition, reject inconsistent entries. */
+              if (!SG018_LE32(h+0x120) || !SG018_LE32(h+0x124))
+                  return "Application partition absent.";
+              for (u32 i=0;i<8;++i) {
+                  u32 off=SG018_LE32(h+0x120+i*8u);
+                  u32 len=SG018_LE32(h+0x124+i*8u);
+                  if (!off && !len) continue;
+                  if (off<10u || !len) return "Invalid partition entry.";
+                  u64 end=((u64)off+len)*512u;
+                  if (end>start) return "Partition overlaps save tail.";
+              }
+              *save_start=(u32)start;
+              *save_tail=(u32)((u64)file_size-start);
+              return NULL;
+          }
+
+          /* AF byte 3 carries the kernel-derived mode; AC stays byte-for-byte identical. */
+          static void SG027_BuildCommand(bool af, u32 target_id, u8 af_mode, u8 cmd[8])
+          {
+              memset(cmd,0,8);
+              cmd[0]=af?0xAF:0xAC;
+              if (af) {
+                  cmd[3]=af_mode;
+                  for (u32 i=0;i<4;++i) cmd[4+i]=(u8)(target_id>>(8*i));
+              }
+          }
+
+          static bool SG018_Preflight(char* report, size_t size, SG018_File* f, const char* name)
+          {
+              u32 id, sec[128];
+              u8 ncsd[512];
+              SG018_Vol v;
+              if (!SG008_CheckSession(report,size,&id)) return false;
+              if (!SG018_OpenVolume(&v,&f->lba0hash)) {
+                  snprintf(report,size,"B8: %08lX\nFAT32 volume not confirmed.\nSelection skipped.",(unsigned long)id);
+                  return false;
+              }
+              if (!SG018_Find(&v,f,name)) {
+                  snprintf(report,size,"B8: %08lX\nTarget not resolved.\nPath chars: %lu\nFolder or I/O failure.\nSelection skipped.",(unsigned long)id,(unsigned long)strlen(name));
+                  return false;
+              }
+              if (!SG018_FileSector(&v,f,0,sec)) {
+                  snprintf(report,size,"Target sector 0 read failed.\nSelection skipped."); return false;
+              }
+              const u8* b=(const u8*)sec;
+              u32 units=SG018_LE32(b+0x104), flag=b[0x1FE];
+              if (memcmp(b+0x100,"NCSD",4)) {
+                  snprintf(report,size,"NCSD magic not confirmed.\nSelection skipped.");
+                  return false;
+              }
+              memcpy(ncsd,b,sizeof(ncsd));
+              if (!SG018_FileSector(&v,f,1,sec)) {
+                  snprintf(report,size,"Target sector 1 read failed.\nSelection skipped."); return false;
+              }
+              u32 c2=sec[0];
+              if (!SG018_FileSector(&v,f,9,sec)) {
+                  snprintf(report,size,"Target sector 9 read failed.\nSelection skipped."); return false;
+              }
+              u32 chip=sec[0x40/4];
+              f->is_card2=(c2!=0xFFFFFFFFu);
+              if (!f->is_card2 && ncsd[0x18D]==2u) {
+                  snprintf(report,size,"Inconsistent Card2 header.\nMedia type 02, no save address.\nSelection skipped.");
+                  return false;
+              }
+              if (f->is_card2) {
+                  const char* reason=SG027_Card2Layout(ncsd,c2,f->size,&f->save_start,&f->save_tail);
+                  if (reason) {
+                      snprintf(report,size,"Card2 layout not accepted.\n%s\nFile: %lu bytes\nWritable LBA: %08lX\nMedia type: %02lX\nUnit exponent: %02lX\nSelection skipped.",
+                          reason,(unsigned long)f->size,(unsigned long)c2,
+                          (unsigned long)ncsd[0x18D],(unsigned long)ncsd[0x18E]);
+                      return false;
+                  }
+              }
+              if (!SG027_Profile(units,flag,c2,chip,f->size,&f->target_id,&f->af_mode)) {
+                  snprintf(report,size,"NCSD profile not supported.\nFile size: %lu bytes\nUnits: %08lX Flag: %02lX\nCard2: %08lX\nChip: %08lX\nSelection skipped.",
+                      (unsigned long)f->size,(unsigned long)units,(unsigned long)flag,
+                      (unsigned long)c2,(unsigned long)chip);
+                  return false;
+              }
+              f->units=units;
+              snprintf(report,size,"B8: %08lX\nPath verified: Card%lu\nFile size: %lu bytes\nCapacity: %lu MiB\nUnits: %08lX Flag: %02lX\nTarget ID: %08lX\nAF mode: %02lX%s\nNo selection sent.",
+                  (unsigned long)id,(unsigned long)(f->is_card2?2u:1u),
+                  (unsigned long)f->size,(unsigned long)(units/2048u),(unsigned long)units,
+                  (unsigned long)flag,(unsigned long)f->target_id,(unsigned long)f->af_mode,
+                  f->af_mode==2u?" (verify only)":"");
+              return true;
+          }
+
+          typedef struct {
+              u32 words, end_ctrl;
+              int state; /* 0 not sent, 1 complete, -1 incomplete */
+          } SG018_Send;
+          typedef struct {
+              SG017_Status last;
+              u32 polls;
+          } SG018_Poll;
+
+          /* Write exactly 128 words for AF; AC has no payload.
+             No USB, SD sector-write, or programming commands. */
+          static SG018_Send SG018_SendSelection(bool af, const char* path, u32 target_id, u8 af_mode)
+          {
+              SG018_Send r={ .state=-1 };
+              u32 payload[128]={0};
+              u8 cmd[8];
+              SG027_BuildCommand(af,target_id,af_mode,cmd);
+              for (u32 i=0;path[i];++i)
+                  payload[i/2] |= (u32)(u8)path[i] << ((i&1u)*16u);
+              u32 expected=af?128u:0u;
+              u64 start=timer_start(); u32 spins=0;
+              for (;;) {
+                  r.end_ctrl=REG_NTRCARDROMCNT;
+                  if (!(r.end_ctrl & NTRCARD_BUSY)) break;
+                  if (++spins>=10000000u || timer_msec(start)>=2000) return r;
+              }
+              REG_NTRCARDMCNT=0x8000u;
+              for (u32 i=0;i<8;++i) REG_NTRCARDCMD[i]=cmd[i];
+              REG_NTRCARDROMCNT=af?0xE1400000u:0xA0416657u;
+              start=timer_start(); spins=0;
+              for (;;) {
+                  r.end_ctrl=REG_NTRCARDROMCNT;
+                  if (r.end_ctrl & NTRCARD_DATA_READY) {
+                      if (r.words>=expected) return r; /* unexpected transfer, never pad/retry */
+                      REG_NTRCARDFIFO=payload[r.words++];
+                  }
+                  if (!(r.end_ctrl & NTRCARD_BUSY)) break;
+                  if (++spins>=10000000u || timer_msec(start)>=2000) return r;
+              }
+              r.state=(r.words==expected)?1:-1;
+              return r;
+          }
+          static SG018_Poll SG018_WaitAD(void)
+          {
+              SG018_Poll p={ .last={.value=0xFFFFFFFFu} };
+              u64 start=timer_start();
+              do {
+                  p.last=SG017_OriginalQuery(0xAD); ++p.polls;
+                  if (p.last.state!=1 || p.last.value==1) break;
+                  wait_msec(10);
+              } while (p.polls<32 && timer_msec(start)<2000);
+              return p;
+          }
+          static bool SG018_Ready(const SG018_Poll* p)
+          {
+              return p->last.state==1 && p->last.value==1;
+          }
+          static const char* SG018_PollState(const SG018_Poll* p)
+          {
+              return !p->polls?"SKIP":(SG018_Ready(p)?"OK":"FAIL");
+          }
+          void StargateProbeSelect027(char* report, size_t size, char* extra, size_t esize, bool select, const char* path)
+          {
+              if (!SG024_PathValid(path)) {
+                  snprintf(report,size,"Invalid ASCII .3ds path.\nSelection skipped.");
+                  return;
+              }
+              const char* name=strrchr(path,'/')+1;
+              SG018_File f={0};
+              if (!SG018_Preflight(report,size,&f,path)) return;
+              u8 cmd[8];
+              SG027_BuildCommand(true,f.target_id,f.af_mode,cmd);
+              snprintf(extra,esize,"File cluster: %lu\nLBA0 FNV: %08lX\nAF: AF0000%02lX%02lX%02lX%02lX%02lX\nPath chars: %lu\nUTF16LE, 512 bytes, NUL padded.\nExpected ID: %08lX",
+                  (unsigned long)f.cluster,(unsigned long)f.lba0hash,(unsigned long)cmd[3],(unsigned long)cmd[4],(unsigned long)cmd[5],
+                  (unsigned long)cmd[6],(unsigned long)cmd[7],(unsigned long)strlen(path),(unsigned long)f.target_id);
+              if (f.is_card2) {
+                  /* Details are structural only; no save bytes are read/written. */
+                  size_t used=strlen(extra);
+                  if (used<esize)
+                      snprintf(extra+used,esize-used,"\nSave byte offset: %08lX\nSave tail: %lu bytes",
+                          (unsigned long)f.save_start,(unsigned long)f.save_tail);
+              }
+              if (!select) return;
+              if (f.af_mode==2u) {
+                  snprintf(report,size,"AF mode 02: known issue.\nHeader and path verified.\nID: %08lX\nVerify only in 027.\nNo selection sent.",
+                      (unsigned long)f.target_id);
+                  return;
+              }
+
+              /* Each stage runs only after the earlier stage was confirmed.
+                 Do not perform B8, mode reinit, or any other cart command afterwards. */
+              SG017_Status pre=SG017_OriginalQuery(0xAD);
+              SG018_Send af={0}, ac={0};
+              SG018_Poll ad1={ .last={.value=0xFFFFFFFFu} }, ad2=ad1;
+              if (pre.state==1 && pre.value==1) {
+                  af=SG018_SendSelection(true,path,f.target_id,f.af_mode);
+                  if (af.state==1) {
+                      ad1=SG018_WaitAD();
+                      if (SG018_Ready(&ad1)) {
+                          ac=SG018_SendSelection(false,path,f.target_id,f.af_mode);
+                          if (ac.state==1) ad2=SG018_WaitAD();
+                      }
+                  }
+              }
+              snprintf(report,size,
+                  "Target verified:\n%.36s%s\nCard%lu: %lu MiB\nID: %08lX Mode: %02lX\nAD before: %08lX %s\nAF %s (%lu/128)\nAD1: %08lX %s\nAC: %s\nAD2: %08lX %s\n%s",
+                  name,strlen(name)>36?"...":"",(unsigned long)(f.is_card2?2u:1u),(unsigned long)(f.units/2048u),(unsigned long)f.target_id,(unsigned long)f.af_mode,(unsigned long)pre.value,(pre.state==1 && pre.value==1)?"OK":"FAIL",
+                  SG017_State(af.state),(unsigned long)af.words,
+                  (unsigned long)ad1.last.value,SG018_PollState(&ad1),
+                  SG017_State(ac.state),(unsigned long)ad2.last.value,SG018_PollState(&ad2),
+                  SG018_Ready(&ad2)?"Sequence complete; verify HOME.":"Stopped; no further commands.");
+              snprintf(extra,esize,
+                  "AF end: %08lX\nAD1 polls: %lu ctrl: %08lX\nAC end: %08lX words: %lu\nAD2 polls: %lu ctrl: %08lX\nNo ARM7 PM action.\nPower off; check HOME.",
+                  (unsigned long)af.end_ctrl,(unsigned long)ad1.polls,(unsigned long)ad1.last.end_ctrl,
+                  (unsigned long)ac.end_ctrl,(unsigned long)ac.words,
+                  (unsigned long)ad2.polls,(unsigned long)ad2.last.end_ctrl);
+          }
+
+          '''
+          p.write_text(text.replace('void Cart_Init(void)', probe + '\nvoid Cart_Init(void)'))
+
+          p = Path('arm9/source/godmode.c')
+          old = '        if ((pad_state & BUTTON_A) && (curr_entry->type != T_FILE) && (curr_entry->type != T_DOTDOT)) { // for dirs'
+          new = r'''        if ((pad_state & BUTTON_A) && switched && !*current_path &&
+                        strncmp(curr_entry->path, "C:", 2) == 0) {
+                        const char* sg_options[] = { "Refresh GAMECART",
+                            "Browse SD folders", "020 fixed targets", "HOME selection" };
+                        u32 sg_choice = ShowSelectPrompt(4, sg_options, "%s", "Stargate HOME bridge 002");
+                        if (sg_choice == 2 || sg_choice == 3 || sg_choice == 4) {
+                            if (!StargateVCartIsTestNtr()) {
+                                ShowPrompt(false, "%s", "Use Alex Rider NTR mode.\nRefresh GAMECART first.\nProbe skipped.");
+                            } else {
+                                static char sg_names[32][256]; /* BSS, not an 8 KiB stack array */
+                                bool sg_dirs[32] = {false};
+                                char report[384] = {0}, extra[384] = {0};
+                                char sg_target[256]={0};
+                                bool sg_select = false;
+                                if (sg_choice == 4) {
+                                    /* 001/002 writes one newline-terminated ASCII path
+                                       to the console SD, not the Stargate microSD. */
+                                    char raw[258];
+                                    size_t n = FileGetData("0:/luma/stargate-preview.txt", raw, sizeof(raw), 0);
+                                    if (!n) {
+                                        ShowPrompt(false, "%s", "No HOME selection found.\nUse Rosalina to save a preview.\nNo cart command sent.");
+                                    } else if (n >= sizeof(raw) || raw[n-1] != '\n') {
+                                        ShowPrompt(false, "%s", "HOME preview too long or incomplete.\nNo cart command sent.");
+                                    } else {
+                                        --n; /* required LF */
+                                        if (n && raw[n-1]=='\r') --n;
+                                        bool valid = n>0 && n<sizeof(sg_target);
+                                        for (size_t i=0; valid && i<n; ++i)
+                                            if ((unsigned char)raw[i]<32 || (unsigned char)raw[i]>126)
+                                                valid=false;
+                                        if (valid) {
+                                            memcpy(sg_target,raw,n);
+                                            sg_target[n]=0;
+                                            valid=StargateHomePathValid002(sg_target);
+                                        }
+                                        if (!valid) {
+                                            sg_target[0]=0;
+                                            ShowPrompt(false,"%s","Invalid HOME .3ds path.\nASCII, max 255 characters,\nmax 2 folder levels.\nNo cart command sent.");
+                                        } else {
+                                            const char* actions[] = { "Verify HOME path (read only)", "Select HOME path (AF/AC)" };
+                                            u32 action=ShowSelectPrompt(2,actions,"%s","HOME selection received");
+                                            if (action!=1 && action!=2) sg_target[0]=0;
+                                            sg_select=(action==2);
+                                        }
+                                    }
+                                } else if (sg_choice == 2) {
+                                    if (ShowPrompt(true, "%s", "Scan test SD folders?\nRead-only FAT32.\nMax 2 levels, ASCII names.\nAF path limit: 255 chars.")) {
+                                        char dirpath[256]="/";
+                                        u32 depth=0;
+                                        for (;;) {
+                                            u32 cnt=StargateListDir024(dirpath,sg_names,sg_dirs,report,sizeof(report));
+                                            ShowPrompt(false,"%s",report);
+                                            u32 chosen=0;
+                                            if (cnt) {
+                                                u32 page=0;
+                                                for (;;) {
+                                                    const char* opts[5];
+                                                    char labels[3][46];
+                                                    u32 first=page*3u;
+                                                    u32 rows=cnt-first;
+                                                    if (rows>3u) rows=3u;
+                                                    u32 n=rows, prev=0, next=0;
+                                                    for (u32 i=0;i<rows;++i) {
+                                                        const char* full=sg_names[first+i];
+                                                        const char* prefix=sg_dirs[first+i]?"[D] ":"";
+                                                        size_t namelen=strlen(full);
+                                                        if (namelen>40)
+                                                            snprintf(labels[i],sizeof(labels[i]),"%s%.24s...%.12s",
+                                                                prefix,full,full+namelen-12);
+                                                        else
+                                                            snprintf(labels[i],sizeof(labels[i]),"%s%.40s",prefix,full);
+                                                        opts[i]=labels[i];
+                                                    }
+                                                    if (page) { opts[n++]="Previous page"; prev=n; }
+                                                    if (first+rows<cnt) { opts[n++]="Next page"; next=n; }
+                                                    const char* leaf=depth?strrchr(dirpath,'/')+1:"Root";
+                                                    u32 pick=ShowSelectPrompt(n,opts,"%.32s%s (%lu/%lu)",leaf,
+                                                        strlen(leaf)>32?"...":"",
+                                                        (unsigned long)(page+1),(unsigned long)((cnt+2)/3));
+                                                    if (!pick) break;
+                                                    if (pick<=rows) { chosen=first+pick; break; }
+                                                    if (prev && pick==prev) { --page; continue; }
+                                                    if (next && pick==next) { ++page; continue; }
+                                                    break;
+                                                }
+                                            }
+                                            /* B or empty folder: go back one level; B in root exits. */
+                                            if (!chosen) {
+                                                if (!depth) break;
+                                                char* slash=strrchr(dirpath,'/');
+                                                if (slash==dirpath) dirpath[1]=0;
+                                                else *slash=0;
+                                                --depth;
+                                                continue;
+                                            }
+                                            char child[256];
+                                            int len=snprintf(child,sizeof(child),"%s%s%s",dirpath,
+                                                depth?"/":"",sg_names[chosen-1]);
+                                            if (len<0 || (size_t)len>=sizeof(child)) {
+                                                ShowPrompt(false,"%s","Path too long. No selection sent.");
+                                                continue;
+                                            }
+                                            if (sg_dirs[chosen-1]) {
+                                                if (depth>=2 || (size_t)len>=sizeof(dirpath)) {
+                                                    ShowPrompt(false,"%s","Max 2 folder levels in 027.");
+                                                    continue;
+                                                }
+                                                if (strlen(sg_names[chosen-1])>40) {
+                                                    char shown[272];
+                                                    if (!StargateWrapPath024(child,shown) ||
+                                                        !ShowPrompt(true,"Open folder:\n%s",shown)) continue;
+                                                }
+                                                memcpy(dirpath,child,(size_t)len+1);
+                                                ++depth;
+                                                continue;
+                                            }
+                                            memcpy(sg_target,child,(size_t)len+1);
+                                            break;
+                                        }
+                                    }
+                                    if (sg_target[0]) {
+                                        const char* actions[] = { "Verify (read only)", "Select (AF/AC)" };
+                                        const char* leaf=strrchr(sg_target,'/')+1;
+                                        u32 action=ShowSelectPrompt(2,actions,"%.36s%s",leaf,strlen(leaf)>36?"...":"");
+                                        if (action!=1 && action!=2) sg_target[0]=0;
+                                        sg_select=(action==2);
+                                    }
+                                } else {
+                                    const char* fixed[] = { "Verify SGTEST (read only)", "Select SGTEST (AF/AC)",
+                                        "Verify SGTEST2 (read only)", "Select SGTEST2 (AF/AC)" };
+                                    u32 pick=ShowSelectPrompt(4,fixed,"%s","020 reference targets");
+                                    if (pick>=1 && pick<=4) {
+                                        strcpy(sg_target,pick>=3?"/SGTEST2.3ds":"/SGTEST.3ds");
+                                        sg_select=(pick==2 || pick==4);
+                                    }
+                                }
+                                char shown[272];
+                                if (sg_target[0] && StargateWrapPath024(sg_target,shown) && ShowPrompt(true,
+                                    sg_select ? "Use backed-up test SD only.\nSelect:\n%s\nAF/AC may change cart state.\nPowers off after result." :
+                                        "Verify:\n%s\nRead-only FAT32 and header.\nPowers off after result.",shown)) {
+                                    memset(report,0,sizeof(report));
+                                    StargateProbeSelect027(report, sizeof(report), extra, sizeof(extra), sg_select, sg_target);
+                                    ShowPrompt(false, "%s\n\nA: %s", report, extra[0] ? "Details" : "Power off");
+                                    if (extra[0]) ShowPrompt(false, "%s\n\nA: Power off", extra);
+                                    exit_mode = GODMODE_EXIT_POWEROFF;
+                                    break;
+                                }
+                            }
+                        } else if ((sg_choice == 1) && ShowPrompt(true, "%s", "Reinitialize GAMECART?")) {
+                            u32 cart_id = InitVCartDrive();
+                            char typestr[16] = {0};
+                            GetVCartTypeString(typestr);
+                            GetDirContents(current_dir, current_path);
+                            cursor = 0;
+                            scroll = 0;
+                            if (cart_id)
+                                ShowPrompt(false, "GAMECART refreshed.\nMode/ID: %s", typestr);
+                            else
+                                ShowPrompt(false, "%s", "GAMECART initialization failed.");
+                        }
+                    } else if ((pad_state & BUTTON_A) && (curr_entry->type != T_FILE) && (curr_entry->type != T_DOTDOT)) { // for dirs'''
+          text = p.read_text()
+          assert text.count(old) == 1, 'Expected exactly one navigation hook; stopping.'
+          assert text.count('#include "gamecart.h"') == 1
+          text = text.replace('#include "gamecart.h"', '#include "gamecart.h"\n#include "protocol.h"\n#include "vcart.h"')
+          assert 'StargateProbeSelect027(report' in new
+          if '#include "fsutil.h"' not in text:
+              text = text.replace('#include "gamecart.h"', '#include "gamecart.h"\n#include "fsutil.h"', 1)
+          p.write_text(text.replace(old, new))
+          PY
+          git diff --check
+          git diff
+      - name: Build experimental payload
+        working-directory: gm9
+        run: |
+          make firm -j2
+          mkdir -p ../artifact
+          cp output/GodMode9.firm ../artifact/StargateHomeBridge-002.firm
+          git diff > ../artifact/source-change.patch
+          cd ../artifact
+          sha256sum StargateHomeBridge-002.firm > SHA256SUMS.txt
+      - name: Upload diagnostic payload
+        uses: actions/upload-artifact@v4
+        with:
+          name: StargateMultiROM-HOME-002-Bridge
+          path: artifact/
+          if-no-files-found: error
