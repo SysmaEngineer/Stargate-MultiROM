@@ -1,0 +1,521 @@
+name: Stargate MultiROM HOME 005 (timed slot diagnostic)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build_home:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    container: devkitpro/devkitarm
+    steps:
+      - name: Install build dependencies
+        run: |
+          apt-get update
+          apt-get install -y git python3 python3-pip build-essential pkg-config libssl-dev libyaml-dev
+          python3 -m pip install --break-system-packages git+https://github.com/TuxSH/firmtool.git
+          if ! command -v makerom >/dev/null; then
+            git clone --depth 1 https://github.com/3DSGuy/Project_CTR.git /tmp/Project_CTR
+            make -C /tmp/Project_CTR/makerom -j2
+            install -m 755 /tmp/Project_CTR/makerom/bin/makerom /usr/local/bin/makerom
+          fi
+          command -v makerom
+          command -v firmtool
+      - name: Download Luma3DS v13.5
+        run: |
+          git clone --recursive --branch v13.5 https://github.com/LumaTeam/Luma3DS.git luma
+          cd luma
+          git rev-parse HEAD
+      - name: Add selector and timed slot diagnostics to Rosalina
+        working-directory: luma
+        run: |
+          cat > /tmp/stargate-selector.c <<'C_SOURCE'
+          // Stargate MultiROM HOME prototype 001 - catalogue and selection preview only.
+          // No gamecard access, no mode changes, no NAND writes.
+          #include <string.h>
+          #include <stdio.h>
+          
+          #define SG_CAT_MAX_BYTES 16384
+          #define SG_MAX_ENTRIES 64
+          #define SG_PATH_MAX 255
+          #define SG_PAGE_ROWS 8
+          #define SG_CATALOG "/luma/stargate-catalog.txt"
+          #define SG_PREVIEW "/luma/stargate-preview.txt"
+          
+          static char sgCatalog[SG_CAT_MAX_BYTES + 1];
+          static const char *sgPaths[SG_MAX_ENTRIES];
+          
+          static bool sgValidPath(const char *path)
+          {
+              size_t n = strlen(path);
+              if (n < 6 || n > SG_PATH_MAX || path[0] != '/') return false;
+              if (path[n-4] != '.' || (path[n-3] != '3') ||
+                  (path[n-2] != 'd' && path[n-2] != 'D') ||
+                  (path[n-1] != 's' && path[n-1] != 'S')) return false;
+              const char *component = path + 1;
+              for (const char *c = component; ; ++c) {
+                  unsigned char ch = (unsigned char)*c;
+                  if (ch == '/' || ch == 0) {
+                      size_t len = c - component;
+                      if (!len || (len == 1 && component[0] == '.') ||
+                          (len == 2 && component[0] == '.' && component[1] == '.')) return false;
+                      if (!ch) break;
+                      component = c + 1;
+                  } else if (ch < 32 || ch > 126 || strchr("\\:*?\"<>|", ch)) {
+                      return false;
+                  }
+              }
+              return true;
+          }
+          
+          static Result sgReadCatalog(unsigned *count, unsigned *skipped)
+          {
+              *count = *skipped = 0;
+              FS_Archive archive;
+              Handle file = 0;
+              Result r = FSUSER_OpenArchive(&archive, ARCHIVE_SDMC, fsMakePath(PATH_EMPTY, ""));
+              if (R_FAILED(r)) return r;
+              r = FSUSER_OpenFile(&file, archive, fsMakePath(PATH_ASCII, SG_CATALOG), FS_OPEN_READ, 0);
+              if (R_SUCCEEDED(r)) {
+                  u64 size = 0;
+                  u32 got = 0;
+                  r = FSFILE_GetSize(file, &size);
+                  if (R_SUCCEEDED(r) && size > SG_CAT_MAX_BYTES) r = -2;
+                  if (R_SUCCEEDED(r)) {
+                      r = FSFILE_Read(file, &got, 0, sgCatalog, (u32)size);
+                      if (R_SUCCEEDED(r) && got != size) r = -3;
+                      if (R_SUCCEEDED(r) && memchr(sgCatalog, 0, got)) r = -4;
+                  }
+                  FSFILE_Close(file);
+                  if (R_SUCCEEDED(r)) {
+                      sgCatalog[got] = '\0';
+                      char *p = sgCatalog;
+                      while (*p) {
+                          char *end = strchr(p, '\n');
+                          if (end) *end = '\0';
+                          size_t len = strlen(p);
+                          if (len && p[len-1] == '\r') p[len-1] = '\0';
+                          if (*p) {
+                              if (sgValidPath(p) && *count < SG_MAX_ENTRIES) sgPaths[(*count)++] = p;
+                              else ++*skipped;
+                          }
+                          if (!end) break;
+                          p = end + 1;
+                      }
+                  }
+              }
+              FSUSER_CloseArchive(archive);
+              return r;
+          }
+          
+          static Result sgSavePreview(const char *path)
+          {
+              FS_Archive archive;
+              Handle file = 0;
+              char data[SG_PATH_MAX + 2];
+              int n = snprintf(data, sizeof(data), "%s\n", path);
+              if (n <= 0 || n >= (int)sizeof(data)) return -5;
+              Result r = FSUSER_OpenArchive(&archive, ARCHIVE_SDMC, fsMakePath(PATH_EMPTY, ""));
+              if (R_FAILED(r)) return r;
+              r = FSUSER_OpenFile(&file, archive, fsMakePath(PATH_ASCII, SG_PREVIEW),
+                                  FS_OPEN_WRITE | FS_OPEN_CREATE, 0);
+              if (R_SUCCEEDED(r)) {
+                  u32 written = 0;
+                  r = FSFILE_SetSize(file, (u64)n);
+                  if (R_SUCCEEDED(r)) {
+                      r = FSFILE_Write(file, &written, 0, data, (u32)n, FS_WRITE_FLUSH);
+                      if (R_SUCCEEDED(r) && written != (u32)n) r = -6;
+                  }
+                  Result closeResult = FSFILE_Close(file);
+                  if (R_SUCCEEDED(r) && R_FAILED(closeResult)) r = closeResult;
+              }
+              FSUSER_CloseArchive(archive);
+              return r;
+          }
+          
+          static void sgDrawPath(const char *path, unsigned y)
+          {
+              char line[39];
+              size_t len = strlen(path);
+              for (size_t i = 0; i < len; i += 38) {
+                  size_t n = len - i;
+                  if (n > 38) n = 38;
+                  memcpy(line, path + i, n);
+                  line[n] = '\0';
+                  Draw_DrawString(10, y, COLOR_WHITE, line);
+                  y += 13;
+              }
+          }
+          
+          static void RosalinaMenu_StargatePrototype(void)
+          {
+              unsigned count = 0, skipped = 0, pos = 0;
+              Result r = sgReadCatalog(&count, &skipped);
+              if (R_FAILED(r) || !count) {
+                  Draw_Lock();
+                  Draw_ClearFramebuffer();
+                  Draw_DrawString(10, 10, COLOR_TITLE, "Stargate MultiROM 005");
+                  Draw_DrawString(10, 38, COLOR_WHITE, "Catalogue unavailable or empty.");
+                  Draw_DrawString(10, 56, COLOR_WHITE, SG_CATALOG);
+                  Draw_DrawFormattedString(10, 76, COLOR_WHITE, "Result: 0x%08lx", (unsigned long)r);
+                  Draw_DrawFormattedString(10, 94, COLOR_WHITE, "Skipped: %u", skipped);
+                  Draw_DrawString(10, 200, COLOR_WHITE, "B: return");
+                  Draw_FlushFramebuffer();
+                  Draw_Unlock();
+                  while (!menuShouldExit && !(waitInputWithTimeout(1000) & KEY_B)) {}
+                  return;
+              }
+              bool detail = false, saved = false;
+              Result saveResult = 0;
+              while (!menuShouldExit) {
+                  Draw_Lock();
+                  Draw_ClearFramebuffer();
+                  Draw_DrawString(10, 10, COLOR_TITLE, "Stargate MultiROM 005");
+                  if (saved) {
+                      Draw_DrawString(10, 36, COLOR_WHITE, R_SUCCEEDED(saveResult) ?
+                                      "Selection preview saved." : "Could not save selection preview.");
+                      Draw_DrawFormattedString(10, 54, COLOR_WHITE, "Result: 0x%08lx", (unsigned long)saveResult);
+                      sgDrawPath(sgPaths[pos], 72);
+                      Draw_DrawString(10, 176, COLOR_WHITE, "No gamecard changes made.");
+                      Draw_DrawString(10, 200, COLOR_WHITE, "B: return to list");
+                      Draw_DrawString(10, 220, COLOR_WHITE, "L+R: screenshot");
+                  } else if (detail) {
+                      Draw_DrawString(10, 35, COLOR_WHITE, "Confirm selection preview:");
+                      sgDrawPath(sgPaths[pos], 56);
+                      Draw_DrawString(10, 176, COLOR_WHITE, "No gamecard changes will be made.");
+                      Draw_DrawString(10, 200, COLOR_WHITE, "A: save preview   B: cancel");
+                      Draw_DrawString(10, 220, COLOR_WHITE, "L+R: screenshot");
+                  } else {
+                      Draw_DrawFormattedString(10, 30, COLOR_WHITE, "%u/%u  Skipped: %u", pos+1, count, skipped);
+                      unsigned start = (pos / SG_PAGE_ROWS) * SG_PAGE_ROWS;
+                      for (unsigned i = start; i < count && i < start+SG_PAGE_ROWS; ++i) {
+                          const char *name = strrchr(sgPaths[i], '/');
+                          if (name) ++name; else name = sgPaths[i];
+                          char line[42];
+                          snprintf(line, sizeof(line), "%c %.37s", i == pos ? '>' : ' ', name);
+                          Draw_DrawString(10, 49 + (i-start)*16, COLOR_WHITE, line);
+                      }
+                      Draw_DrawString(10, 190, COLOR_WHITE, "Up/Down: browse | Left/Right: page");
+                      Draw_DrawString(10, 207, COLOR_WHITE, "A: details   B: return");
+                      Draw_DrawString(10, 224, COLOR_WHITE, "L+R: screenshot");
+                  }
+                  Draw_FlushFramebuffer();
+                  Draw_Unlock();
+                  u32 key = waitInputWithTimeout(1000);
+                  if (menuShouldExit) break;
+                  if (saved) {
+                      if (key & KEY_B) saved = detail = false;
+                  } else if (detail) {
+                      if (key & KEY_B) detail = false;
+                      else if (key & KEY_A) {
+                          saveResult = sgSavePreview(sgPaths[pos]);
+                          saved = true;
+                      }
+                  } else {
+                      if (key & KEY_B) break;
+                      if (key & KEY_A) detail = true;
+                      else if (key & KEY_DOWN) pos = (pos+1) % count;
+                      else if (key & KEY_UP) pos = (pos+count-1) % count;
+                      else if (key & KEY_RIGHT) pos = pos+SG_PAGE_ROWS < count ? pos+SG_PAGE_ROWS : count-1;
+                      else if (key & KEY_LEFT) pos = pos >= SG_PAGE_ROWS ? pos-SG_PAGE_ROWS : 0;
+                  }
+              }
+          }
+          
+          // HOME 005: one native slot power cycle, timed read-only status samples.
+          // No raw gamecard commands, ROM reads, cart firmware writes or automatic selection.
+          typedef struct {
+              Result insertedResult, powerResult, typeResult;
+              bool inserted, powered, typeKnown;
+              FS_CardType type;
+          } SG005_SlotState;
+          
+          static SG005_SlotState sg005ReadSlot(void)
+          {
+              SG005_SlotState s = {0};
+              s.typeResult = (Result)-1;
+              s.insertedResult = FSUSER_CardSlotIsInserted(&s.inserted);
+              s.powerResult = FSUSER_CardSlotGetCardIFPowerStatus(&s.powered);
+              if (R_SUCCEEDED(s.insertedResult) && s.inserted &&
+                  R_SUCCEEDED(s.powerResult) && s.powered) {
+                  s.typeResult = FSUSER_GetCardType(&s.type);
+                  s.typeKnown = R_SUCCEEDED(s.typeResult);
+              }
+              return s;
+          }
+          
+          static bool sg005SlotReady(const SG005_SlotState *s)
+          {
+              return R_SUCCEEDED(s->insertedResult) && s->inserted &&
+                     R_SUCCEEDED(s->powerResult) && s->powered;
+          }
+          
+          static const char *sg005TypeName(const SG005_SlotState *s)
+          {
+              if (!s->typeKnown) return "Unknown";
+              if (s->type == CARD_CTR) return "CTR (3DS)";
+              if (s->type == CARD_TWL) return "TWL (DS)";
+              return "Other";
+          }
+          
+          static void sg005DrawSlot(unsigned y, const char *name, const SG005_SlotState *s)
+          {
+              Draw_DrawFormattedString(10, y, COLOR_WHITE, "%s: %s", name, sg005TypeName(s));
+              Draw_DrawFormattedString(10, y+14, COLOR_WHITE, "Inserted: %s | Power: %s",
+                  R_FAILED(s->insertedResult) ? "?" : (s->inserted ? "yes" : "no"),
+                  R_FAILED(s->powerResult) ? "?" : (s->powered ? "on" : "off"));
+              Draw_DrawFormattedString(10, y+28, COLOR_WHITE, "Type result: %08lx", (unsigned long)(u32)s->typeResult);
+          }
+          
+          #define SG005_SAMPLE_COUNT 6
+          static const unsigned sg005Seconds[SG005_SAMPLE_COUNT] = {0, 1, 3, 5, 10, 15};
+
+          // Retain only the session's results in RAM so HOME can be resumed and rechecked.
+          // A reboot clears the history and permits one new explicitly confirmed cycle.
+          static struct {
+              bool attempted;
+              SG005_SlotState before, samples[SG005_SAMPLE_COUNT];
+              unsigned count;
+              Result offResult, offStatusResult, onResult;
+              bool offPowered;
+          } sg005History;
+
+          static bool sg005CanCycle(const SG005_SlotState *s)
+          {
+              return !sg005History.attempted && sg005SlotReady(s) &&
+                     s->typeKnown && (s->type == CARD_CTR || s->type == CARD_TWL);
+          }
+
+          static const char *sg005ShortType(const SG005_SlotState *s)
+          {
+              if (!s->typeKnown) return "?";
+              if (s->type == CARD_CTR) return "CTR";
+              if (s->type == CARD_TWL) return "TWL";
+              return "Other";
+          }
+
+          static void sg005DrawHistory(bool sampling)
+          {
+              Draw_DrawFormattedString(10, 29, COLOR_WHITE, "Before: %s", sg005TypeName(&sg005History.before));
+              Draw_DrawFormattedString(10, 43, COLOR_WHITE, "OFF: %08lx  ON: %08lx",
+                  (unsigned long)(u32)sg005History.offResult, (unsigned long)(u32)sg005History.onResult);
+              Draw_DrawFormattedString(10, 57, COLOR_WHITE, "OFF status: %s (%08lx)",
+                  R_FAILED(sg005History.offStatusResult) ? "?" : (sg005History.offPowered ? "on" : "off"),
+                  (unsigned long)(u32)sg005History.offStatusResult);
+              Draw_DrawString(10, 75, COLOR_TITLE, "Time  Type   I/P  Type result");
+              for (unsigned i = 0; i < sg005History.count; ++i) {
+                  const SG005_SlotState *s = &sg005History.samples[i];
+                  char result[9];
+                  if (sg005SlotReady(s)) snprintf(result, sizeof(result), "%08lx", (unsigned long)(u32)s->typeResult);
+                  else memcpy(result, "--------", sizeof(result));
+                  Draw_DrawFormattedString(10, 90 + i*14, COLOR_WHITE,
+                      "%2us   %-5s  %c/%c  %s", sg005Seconds[i], sg005ShortType(s),
+                      R_FAILED(s->insertedResult) ? '?' : (s->inserted ? 'Y' : 'N'),
+                      R_FAILED(s->powerResult) ? '?' : (s->powered ? 'Y' : 'N'), result);
+              }
+              Draw_DrawString(10, 181, COLOR_WHITE, "I=inserted P=powered; -=not read");
+              if (sampling)
+                  Draw_DrawString(10, 204, COLOR_WHITE, "Sampling... please wait.");
+              else {
+                  Draw_DrawString(10, 204, COLOR_WHITE, "B: current status  L+R: screenshot");
+                  Draw_DrawString(10, 220, COLOR_WHITE, "Exit Rosalina, then reopen to recheck.");
+              }
+          }
+
+          static void sg005RunCycle(const SG005_SlotState *before)
+          {
+              bool response = false;
+              sg005History.attempted = true;
+              sg005History.before = *before;
+              sg005History.count = 0;
+              Draw_Lock();
+              Draw_ClearFramebuffer();
+              Draw_DrawString(10, 10, COLOR_TITLE, "Stargate Slot Diagnostic 005");
+              Draw_DrawString(10, 58, COLOR_WHITE, "One slot power cycle; please wait.");
+              Draw_FlushFramebuffer();
+              Draw_Unlock();
+
+              sg005History.offResult = FSUSER_CardSlotPowerOff(&response);
+              svcSleepThread(750000000LL);
+              sg005History.offStatusResult = FSUSER_CardSlotGetCardIFPowerStatus(&sg005History.offPowered);
+              // Always request restoration once, even if OFF failed; no repeated cycles.
+              sg005History.onResult = FSUSER_CardSlotPowerOn(&response);
+              for (unsigned i = 0; i < SG005_SAMPLE_COUNT; ++i) {
+                  if (i) svcSleepThread((s64)(sg005Seconds[i] - sg005Seconds[i-1]) * 1000000000LL);
+                  if (menuShouldExit) break;
+                  sg005History.samples[i] = sg005ReadSlot();
+                  sg005History.count = i+1;
+                  Draw_Lock();
+                  Draw_ClearFramebuffer();
+                  Draw_DrawString(10, 10, COLOR_TITLE, "Stargate Slot Diagnostic 005");
+                  sg005DrawHistory(i+1 < SG005_SAMPLE_COUNT);
+                  Draw_FlushFramebuffer();
+                  Draw_Unlock();
+              }
+          }
+
+          static void RosalinaMenu_StargateSlot005(void)
+          {
+              SG005_SlotState current = sg005ReadSlot();
+              unsigned page = 0; // 0: observe, 1: confirmation, 2: history
+              bool skipped = false;
+              while (!menuShouldExit) {
+                  Draw_Lock();
+                  Draw_ClearFramebuffer();
+                  Draw_DrawString(10, 10, COLOR_TITLE, "Stargate Slot Diagnostic 005");
+                  if (page == 0) {
+                      sg005DrawSlot(33, "Current", &current);
+                      Draw_DrawFormattedString(10, 79, COLOR_WHITE, "Insert query: %08lx",
+                          (unsigned long)(u32)current.insertedResult);
+                      Draw_DrawFormattedString(10, 93, COLOR_WHITE, "Power query:  %08lx",
+                          (unsigned long)(u32)current.powerResult);
+                      if (sg005History.attempted) {
+                          Draw_DrawFormattedString(10, 119, COLOR_WHITE, "Before cycle: %s", sg005TypeName(&sg005History.before));
+                          Draw_DrawString(10, 139, COLOR_WHITE, "One cycle already used this boot.");
+                          Draw_DrawString(10, 155, COLOR_WHITE, "Y: timed history (RAM only)");
+                      } else if (sg005CanCycle(&current))
+                          Draw_DrawString(10, 138, COLOR_WHITE, "A: prepare one slot power cycle");
+                      else
+                          Draw_DrawString(10, 138, COLOR_WHITE, "Cycle blocked: card not identified.");
+                      if (skipped) Draw_DrawString(10, 173, COLOR_WHITE, "Cycle skipped: state changed.");
+                      Draw_DrawString(10, 194, COLOR_WHITE, "X: read again   B: return");
+                      Draw_DrawString(10, 220, COLOR_WHITE, "L+R: screenshot");
+                  } else if (page == 1) {
+                      Draw_DrawString(10, 34, COLOR_WHITE, "Confirm slot power OFF then ON.");
+                      Draw_DrawString(10, 60, COLOR_WHITE, "HOME only: close any active game.");
+                      Draw_DrawString(10, 78, COLOR_WHITE, "Use backed-up test SD.");
+                      Draw_DrawString(10, 96, COLOR_WHITE, "Do not remove the cartridge.");
+                      Draw_DrawString(10, 121, COLOR_WHITE, "Six status reads over ~15 seconds.");
+                      Draw_DrawString(10, 138, COLOR_WHITE, "No mode-switch command is sent.");
+                      Draw_DrawString(10, 193, COLOR_WHITE, "A: cycle once   B: cancel");
+                  } else {
+                      sg005DrawHistory(false);
+                  }
+                  Draw_FlushFramebuffer();
+                  Draw_Unlock();
+
+                  u32 key = waitInputWithTimeout(1000);
+                  if (menuShouldExit) break;
+                  if (page == 0) {
+                      if (key & KEY_B) break;
+                      if (key & KEY_X) {
+                          current = sg005ReadSlot();
+                          skipped = false;
+                      } else if ((key & KEY_Y) && sg005History.attempted) page = 2;
+                      else if ((key & KEY_A) && sg005CanCycle(&current)) page = 1;
+                  } else if (page == 1) {
+                      if (key & KEY_B) page = 0;
+                      else if (key & KEY_A) {
+                          current = sg005ReadSlot();
+                          if (sg005CanCycle(&current)) {
+                              sg005RunCycle(&current);
+                              page = 2;
+                          } else {
+                              skipped = true;
+                              page = 0;
+                          }
+                      }
+                  } else if (key & KEY_B) {
+                      current = sg005ReadSlot();
+                      page = 0;
+                  }
+              }
+          }
+          C_SOURCE
+          python3 - <<'PY_PATCH'
+          from pathlib import Path
+          import re
+          path = Path('sysmodules/rosalina/source/menus.c')
+          src = path.read_text()
+          pattern = r'\bMenu\s+rosalinaMenu\s*=\s*\{'
+          matches = list(re.finditer(pattern, src))
+          assert len(matches) == 1, 'Rosalina root menu not found exactly once.'
+          root = matches[0].start()
+          anchor = re.search(r'\{\s*"Take screenshot"\s*,\s*METHOD\s*,', src[root:])
+          assert anchor, 'Expected menu item not found; stopping without patch.'
+          idx = root + anchor.start()
+          item = ('{ "Stargate MultiROM...", METHOD, .method = &RosalinaMenu_StargatePrototype },\n    '
+                  '{ "Stargate Slot Diagnostic...", METHOD, .method = &RosalinaMenu_StargateSlot005 },\n    ')
+          src = src[:idx] + item + src[idx:]
+          extra = Path('/tmp/stargate-selector.c').read_text()
+          src = src[:root] + extra + '\n' + src[root:]
+          # Correct the native menu screenshot header/data offset (64 bytes).
+          # Restrict this change to the self-screenshot helper.
+          start = src.index('static Result menuWriteSelfScreenshot(')
+          stop = src.index('void menuTakeSelfScreenshot(', start)
+          helper = src[start:stop]
+          helper, changed = re.subn(r'\b54\b', '64', helper)
+          assert changed == 3, f'Unexpected screenshot helper layout: {changed} offsets'
+          src = src[:start] + helper + src[stop:]
+          path.write_text(src)
+
+          # Enable upstream's optional screenshot-of-Rosalina feature.
+          # Restrict the shoulder chord to an active menu on New-model hardware.
+          menu_path = Path('sysmodules/rosalina/source/menu.c')
+          menu_src = menu_path.read_text()
+          macro = r'(?m)^([ \t]*)//[ \t]*(#define[ \t]+ROSALINA_MENU_SELF_SCREENSHOT\b[^\n]*)$'
+          menu_src, n = re.subn(macro, r'\1\2', menu_src)
+          assert n == 1, 'Expected one disabled native screenshot feature.'
+          ref_decl = 'static s32 menuRefCount = 0;'
+          hook = 'void scanInputHook(void)'
+          assert menu_src.count(ref_decl) == 1 and menu_src.count(hook) == 1
+          # Move the existing definition earlier so the input hook can guard the capture.
+          menu_src = menu_src.replace(ref_decl, '', 1)
+          menu_src = menu_src.replace(hook, ref_decl + '\n\n' + hook, 1)
+          old_combo = 'KEY_L | KEY_DUP | KEY_SELECT'
+          assert menu_src.count(old_combo) == 1, 'Unexpected native screenshot chord.'
+          menu_src = menu_src.replace(old_combo, 'KEY_L | KEY_R', 1)
+          old_condition = 'if ((hidKeysHeld() & selfScreenshotCombo) == selfScreenshotCombo && (hidKeysDown() & selfScreenshotCombo) != 0)'
+          new_condition = 'if (isN3DS && menuRefCount > 0 && !menuShouldExit &&\n        (hidKeysHeld() & selfScreenshotCombo) == selfScreenshotCombo && (hidKeysDown() & selfScreenshotCombo) != 0)'
+          assert menu_src.count(old_condition) == 1, 'Unexpected native screenshot input hook.'
+          menu_src = menu_src.replace(old_condition, new_condition, 1)
+          menu_path.write_text(menu_src)
+          PY_PATCH
+          git diff --check
+          git diff
+      - name: Build Luma3DS (SD-only experiment)
+        working-directory: luma
+        run: |
+          make -j2
+          mkdir -p ../artifact
+          if [ -f out/boot.firm ]; then
+            cp out/boot.firm ../artifact/boot.firm
+          elif [ -f boot.firm ]; then
+            cp boot.firm ../artifact/boot.firm
+          else
+            echo 'boot.firm not found'; exit 1
+          fi
+          git diff > ../artifact/source-change.patch
+          git rev-parse HEAD > ../artifact/upstream-commit.txt
+          # Preserve tracked license notices without assuming a particular filename.
+          python3 - <<'PY_LICENSE'
+          from pathlib import Path
+          import shutil
+          import subprocess
+          paths = subprocess.check_output(['git', 'ls-files', '-z']).split(b'\0')
+          found = 0
+          for raw in paths:
+              if not raw:
+                  continue
+              path = Path(raw.decode('utf-8', errors='surrogateescape'))
+              if path.name.lower().startswith(('license', 'copying')) and path.is_file():
+                  dest = Path('../artifact/licenses') / path
+                  dest.parent.mkdir(parents=True, exist_ok=True)
+                  shutil.copy2(path, dest)
+                  found += 1
+          print(f'License notices copied: {found}')
+          if not found:
+              print('Warning: no LICENSE/COPYING file found; see upstream commit and source patch.')
+          PY_LICENSE
+          cd ../artifact
+          sha256sum boot.firm > SHA256SUMS.txt
+          printf '%s\n' '/3d mahjongg.3ds' '/OTRO.3ds' > stargate-catalog-example.txt
+      - name: Upload experimental build
+        uses: actions/upload-artifact@v4
+        with:
+          name: StargateMultiROM-HOME-005-Luma
+          path: artifact/
+          if-no-files-found: error
