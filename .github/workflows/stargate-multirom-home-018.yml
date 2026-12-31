@@ -1,0 +1,178 @@
+name: Stargate MultiROM HOME 018 (standard interface audit)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit_interfaces:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    container: devkitpro/devkitarm
+    steps:
+      - name: Ensure report generator is available
+        run: |
+          if ! command -v python3 >/dev/null 2>&1; then
+            apt-get update
+            apt-get install -y python3
+          fi
+      - name: Inspect public libctru declarations and exported wrappers
+        run: |
+          mkdir -p artifact
+          python3 - <<'PY'
+          from pathlib import Path
+          import hashlib
+          import os
+          import re
+          import shutil
+          import subprocess
+
+          # Audit only a fixed list of published, high-level interfaces.
+          # No connection to a console, no calls to the interfaces, no raw
+          # command transmission, privilege changes, or device state changes.
+          root = Path(os.environ.get("DEVKITPRO", "/opt/devkitpro"))
+          libroot = root / "libctru"
+          headers = {
+              "FS": libroot / "include" / "3ds" / "services" / "fs.h",
+              "AM": libroot / "include" / "3ds" / "services" / "am.h",
+          }
+          APIs = (
+              ("FS", "FSUSER_CardSlotIsInserted", "presence", "017: passed"),
+              ("FS", "FSUSER_CardSlotGetCardIFPowerStatus", "power observation", "017: passed"),
+              ("FS", "FSUSER_GetCardType", "CTR/TWL observation", "017: passed"),
+              ("FS", "FSUSER_GetLegacyRomHeader", "legacy metadata", "017: ALXX returned"),
+              ("FS", "FSUSER_GetLegacyRomHeader2", "alternate legacy metadata", "not tested"),
+              ("AM", "amInit", "metadata service initialization", "017: passed"),
+              ("AM", "amExit", "metadata service cleanup", "017: query completed"),
+              ("AM", "AM_GetTitleCount", "title count", "017: one CTR title"),
+              ("AM", "AM_GetTitleList", "title IDs", "017: passed"),
+              ("AM", "AM_GetTitleInfo", "additional title metadata", "not tested"),
+              ("FS", "FSUSER_CardSlotPowerOn", "slot power control (not called)", "004/005: earlier cycle experiment"),
+              ("FS", "FSUSER_CardSlotPowerOff", "slot power control (not called)", "004/005: earlier cycle experiment"),
+          )
+
+          def run(args):
+              try:
+                  p = subprocess.run(args, stdout=subprocess.PIPE,
+                      stderr=subprocess.PIPE, text=True, timeout=30, check=False)
+                  return p.returncode, p.stdout, p.stderr.strip()
+              except (OSError, subprocess.TimeoutExpired) as e:
+                  return -1, "", str(e)
+
+          lines = [
+              "STARGATE MULTIROM HOME 018 — STANDARD INTERFACE AUDIT",
+              "Host-only report; no console or cart interaction.",
+              "",
+              "SCOPE",
+              "This job inventories public libctru wrappers in the same container family",
+              "used for the Luma 017 build (installed versions may differ).",
+              "A declaration or archive symbol does not prove runtime access, permission,",
+              "successful IPC, or support for a vendor-specific game-selection operation.",
+              "",
+              "TOOLCHAIN",
+          ]
+
+          rc, out, err = run(["pacman", "-Q", "libctru"])
+          lines.append("libctru package: " + (out.strip() if rc == 0 else "not determined"))
+          gcc = shutil.which("arm-none-eabi-gcc") or str(root / "devkitARM" / "bin" / "arm-none-eabi-gcc")
+          rc, out, err = run([gcc, "--version"])
+          lines.append("Compiler: " + (out.splitlines()[0] if rc == 0 and out else "not determined"))
+          lines.append("")
+
+          sources = {}
+          lines.append("REVIEWED HEADERS")
+          for key, path in headers.items():
+              if not path.is_file():
+                  sources[key] = None
+                  lines.append(key + ": unavailable")
+                  continue
+              raw = path.read_bytes()
+              # Remove comments so mentions in documentation are not counted as declarations.
+              text = raw.decode("utf-8", errors="replace")
+              text = re.sub(r"/\*.*?\*/|//[^\n]*", "", text, flags=re.S)
+              sources[key] = text
+              lines.append(key + ": " + path.name + " SHA256 " + hashlib.sha256(raw).hexdigest())
+          lines.append("")
+
+          archives = [libroot / "lib" / "libctru.a", libroot / "lib" / "libctrud.a"]
+          nm = shutil.which("arm-none-eabi-nm") or str(root / "devkitARM" / "bin" / "arm-none-eabi-nm")
+          symbols = {}
+          lines.append("REVIEWED LIBRARY ARCHIVES")
+          for path in archives:
+              if not path.is_file():
+                  lines.append(path.name + ": not present")
+                  continue
+              rc, out, err = run([nm, "-g", "--defined-only", str(path)])
+              if rc != 0:
+                  lines.append(path.name + ": symbol inspection unavailable")
+                  continue
+              # Only defined global symbols; no disassembly or analysis of implementation.
+              symbols[path.name] = set()
+              for line in out.splitlines():
+                  m = re.match(r"^\s*[0-9a-fA-F]+\s+[A-Za-z]\s+(\S+)\s*$", line)
+                  if m:
+                      symbols[path.name].add(m.group(1))
+              lines.append(path.name + ": symbol inspection completed")
+          lines.append("")
+
+          lines.extend([
+              "WRAPPER INVENTORY",
+              "Declaration = exact function prototype in a reviewed public header.",
+              "Symbol = defined global symbol in the inspected static archive(s).",
+              "Prior evidence is from the project tests, not a result of this audit.",
+              "",
+          ])
+          for family, name, purpose, evidence in APIs:
+              source = sources[family]
+              decl = None
+              if source is not None:
+                  pattern = r"\b(?:Result|void)\s+" + re.escape(name) + r"\s*\([^;{}]*\)\s*;"
+                  m = re.search(pattern, source, flags=re.S)
+                  decl = " ".join(m.group(0).split()) if m else ""
+              matches = sorted(archive for archive, names in symbols.items() if name in names)
+              lines.extend([
+                  name,
+                  "  Purpose: " + purpose,
+                  "  Declaration: " + (decl if decl else ("not checked" if decl is None else "not found")),
+                  "  Symbol: " + (", ".join(matches) if matches else ("not found" if symbols else "not checked")),
+                  "  Prior evidence: " + evidence,
+                  "",
+              ])
+
+          lines.append("VENDOR-NAMED DECLARATIONS (reviewed FS and AM headers only)")
+          named = []
+          for family, source in sources.items():
+              if source is not None:
+                  # Restrict the search to vendor-named function declarations.
+                  pattern = r"\b(?:Result|void)\s+(\w*stargate\w*)\s*\([^;{}]*\)\s*;"
+                  for m in re.finditer(pattern, source, flags=re.I | re.S):
+                      named.append(family + ": " + " ".join(m.group(0).split()))
+          if named:
+              lines.extend(named)
+          else:
+              lines.append("No vendor-named declaration found in the headers that were available.")
+          if any(v is None for v in sources.values()):
+              lines.append("WARNING: header inventory incomplete.")
+          lines.extend([
+              "",
+              "INTERPRETATION",
+              "The previously validated standard operations observe slot state and game metadata.",
+              "The standard slot power wrappers are power management, not game-selection wrappers.",
+              "The 004/005 experiments did not establish reliable automatic HOME recovery.",
+              "No new device operation is performed by 018.",
+              "This bounded public-interface inventory does not rule out other interfaces.",
+              "Direct software selection has not been demonstrated by this audit.",
+          ])
+
+          report = Path("artifact/stargate-interface-audit-018.txt")
+          report.write_text("\n".join(lines)+"\n", encoding="utf-8")
+          print(report.read_text(encoding="utf-8"))
+          PY
+      - name: Upload interface inventory
+        uses: actions/upload-artifact@v4
+        with:
+          name: StargateMultiROM-HOME-018-InterfaceAudit
+          path: artifact/
+          if-no-files-found: error
