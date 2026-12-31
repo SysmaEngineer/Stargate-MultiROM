@@ -1,0 +1,953 @@
+name: Stargate MultiROM HOME 013 (large catalogue and filters)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build_home:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    container: devkitpro/devkitarm
+    steps:
+      - name: Install build dependencies
+        run: |
+          apt-get update
+          apt-get install -y git python3 python3-pip build-essential pkg-config libssl-dev libyaml-dev
+          python3 -m pip install --break-system-packages git+https://github.com/TuxSH/firmtool.git
+          if ! command -v makerom >/dev/null; then
+            git clone --depth 1 https://github.com/3DSGuy/Project_CTR.git /tmp/Project_CTR
+            make -C /tmp/Project_CTR/makerom -j2
+            install -m 755 /tmp/Project_CTR/makerom/bin/makerom /usr/local/bin/makerom
+          fi
+          command -v makerom
+          command -v firmtool
+      - name: Download Luma3DS v13.5
+        run: |
+          git clone --recursive --branch v13.5 https://github.com/LumaTeam/Luma3DS.git luma
+          cd luma
+          git rev-parse HEAD
+      - name: Add mode-aware selector and read-only slot diagnostics to Rosalina
+        working-directory: luma
+        run: |
+          cat > /tmp/stargate-selector.c <<'C_SOURCE'
+          // Stargate MultiROM HOME prototype 001 - catalogue and selection preview only.
+          // Read-only slot status, selection preview on console SD; no mode changes or NAND writes.
+          #include <string.h>
+          #include <stdio.h>
+          #include <3ds/services/am.h>
+          
+          #define SG_PATH_MAX 255
+          #define SG_PAGE_ROWS 8
+          #define SG_CATALOG "/luma/stargate-catalog.txt"
+          #define SG_PREVIEW "/luma/stargate-preview.txt"
+          
+          
+          /* Shared HOME 013 path policy. Preserve the existing conservative ASCII
+             character set and 255-byte limit; allow up to eight directory components. */
+          #define SG013_MAX_DEPTH 8u
+          #define SG013_MAX_PATH 255u
+
+          static const char* sg013ComponentError(const char* name, size_t n, bool directory)
+          {
+              if (!n) return "Empty path component.";
+              if (n > SG013_MAX_PATH) return "Component exceeds 255 chars.";
+              if (name[0]=='.' || name[0]==' ' || name[n-1]=='.' || name[n-1]==' ')
+                  return "Component begins/ends with dot/space.";
+              for (size_t i=0; i<n; ++i) {
+                  unsigned char c=(unsigned char)name[i];
+                  if (!((c>='A' && c<='Z') || (c>='a' && c<='z') ||
+                        (c>='0' && c<='9') || c=='_' || c=='-') &&
+                      (c==0 || !strchr(" .()[]+,&!'#", (int)c)))
+                      return "Unsupported character (ASCII only).";
+              }
+              if (!directory && (n<5 || name[n-4]!='.' || name[n-3]!='3' ||
+                  (name[n-2]!='d' && name[n-2]!='D') || (name[n-1]!='s' && name[n-1]!='S')))
+                  return "Filename must end in .3ds.";
+              return NULL;
+          }
+
+          static const char* sg013PathError(const char* path)
+          {
+              if (!path || path[0]!='/') return "Path must begin with /.";
+              if (strlen(path)>SG013_MAX_PATH) return "Path exceeds 255 chars.";
+              const char* part=path+1;
+              unsigned depth=0;
+              for (;;) {
+                  const char* slash=strchr(part,'/');
+                  size_t n=slash?(size_t)(slash-part):strlen(part);
+                  const char* err=sg013ComponentError(part,n,slash!=NULL);
+                  if (err) return err;
+                  if (!slash) return NULL;
+                  if (++depth>SG013_MAX_DEPTH) return "More than 8 folder levels.";
+                  part=slash+1;
+              }
+          }
+
+          static bool sgValidPath(const char *path)
+          {
+              return sg013PathError(path)==NULL;
+          }
+
+          /* Indexed, streaming catalogue on the CONSOLE SD. Only page offsets, group
+             names and one page of paths are retained in RAM. The file remains read-only. */
+          #define SG_CAT_MAX_BYTES (4u*1024u*1024u)
+          #define SG_MAX_ENTRIES 8192u
+          #define SG_MAX_PAGES ((SG_MAX_ENTRIES+SG_PAGE_ROWS-1)/SG_PAGE_ROWS)
+          #define SG_GROUP_MAX 64u
+          #define SG_SEARCH_MAX 31u
+
+          typedef struct {
+              unsigned group; // 0=all, 1=root, >=2=top-level folder
+              unsigned initial; // 0=all, 1..26=A..Z, 27=#
+              char query[SG_SEARCH_MAX+1];
+          } SG013_Filter;
+
+          static struct {
+              FS_Archive archive;
+              Handle file;
+              u32 size, pos, bufPos, bufLen;
+              u8 buf[4096];
+              Result error;
+              bool opened;
+          } sg013Cat;
+          static u32 sg013PageOffsets[SG_MAX_PAGES];
+          static char sg013Page[SG_PAGE_ROWS][SG_PATH_MAX+1];
+          static char sg013Groups[SG_GROUP_MAX][SG_PATH_MAX+1];
+          static unsigned sg013GroupCount;
+          static bool sg013GroupsLimited;
+
+          static unsigned char sg013Upper(unsigned char c)
+          {
+              return c>='a' && c<='z' ? c-'a'+'A' : c;
+          }
+
+          static bool sg013EqualN(const char* a, const char* b, size_t n)
+          {
+              for(size_t i=0;i<n;++i)
+                  if(sg013Upper((unsigned char)a[i])!=sg013Upper((unsigned char)b[i]))return false;
+              return true;
+          }
+
+          static bool sg013ContainsFold(const char* text,const char* query)
+          {
+              size_t n=strlen(query), t=strlen(text);
+              if(!n)return true;
+              if(n>t)return false;
+              for(size_t i=0;i<=t-n;++i)
+                  if(sg013EqualN(text+i,query,n))return true;
+              return false;
+          }
+
+          static void sg013CloseCatalog(void)
+          {
+              if(sg013Cat.opened){
+                  FSFILE_Close(sg013Cat.file);
+                  FSUSER_CloseArchive(sg013Cat.archive);
+                  sg013Cat.opened=false;
+              }
+          }
+
+          static Result sg013OpenCatalog(void)
+          {
+              sg013CloseCatalog();
+              Result r=FSUSER_OpenArchive(&sg013Cat.archive,ARCHIVE_SDMC,fsMakePath(PATH_EMPTY,""));
+              if(R_FAILED(r))return r;
+              r=FSUSER_OpenFile(&sg013Cat.file,sg013Cat.archive,fsMakePath(PATH_ASCII,SG_CATALOG),FS_OPEN_READ,0);
+              if(R_FAILED(r)){FSUSER_CloseArchive(sg013Cat.archive);return r;}
+              sg013Cat.opened=true;
+              u64 size=0;
+              r=FSFILE_GetSize(sg013Cat.file,&size);
+              if(R_SUCCEEDED(r)&&size>SG_CAT_MAX_BYTES)r=(Result)-2;
+              if(R_FAILED(r)){sg013CloseCatalog();return r;}
+              sg013Cat.size=(u32)size;
+              return 0;
+          }
+
+          static void sg013Seek(u32 offset)
+          {
+              sg013Cat.pos=offset;
+              sg013Cat.bufPos=sg013Cat.bufLen=0;
+              sg013Cat.error=0;
+          }
+
+          // -1 = end of file; -2 = read error (separate from any byte value).
+          static int sg013Byte(void)
+          {
+              if(sg013Cat.pos>=sg013Cat.size)return -1;
+              if(sg013Cat.bufPos>=sg013Cat.bufLen){
+                  u32 want=sg013Cat.size-sg013Cat.pos,got=0;
+                  if(want>sizeof(sg013Cat.buf))want=sizeof(sg013Cat.buf);
+                  Result r=FSFILE_Read(sg013Cat.file,&got,sg013Cat.pos,sg013Cat.buf,want);
+                  if(R_FAILED(r)||got!=want){
+                      sg013Cat.error=R_FAILED(r)?r:(Result)-3;
+                      return -2;
+                  }
+                  sg013Cat.bufPos=0;
+                  sg013Cat.bufLen=got;
+              }
+              ++sg013Cat.pos;
+              return sg013Cat.buf[sg013Cat.bufPos++];
+          }
+
+          // 1 = valid path; 2 = invalid or blank line; 0 = EOF; -1 = read error.
+          // Accept LF or CRLF and final line without LF, reject NUL and overlong lines.
+          static int sg013Line(char path[SG_PATH_MAX+2],u32* offset)
+          {
+              *offset=sg013Cat.pos;
+              unsigned n=0;
+              bool over=false,bad=false,any=false;
+              for(;;){
+                  int c=sg013Byte();
+                  if(c==-2)return -1;
+                  if(c==-1&&!any)return 0;
+                  if(c==-1||c=='\n')break;
+                  any=true;
+                  if(c==0)bad=true;
+                  if(n<SG_PATH_MAX+1)path[n++]=(char)c;
+                  else over=true;
+              }
+              if(n&&path[n-1]=='\r')--n;
+              if(n>SG_PATH_MAX||over||bad||!n)return 2;
+              path[n]=0;
+              return sgValidPath(path)?1:2;
+          }
+
+          static size_t sg013TopLength(const char* path)
+          {
+              const char* slash=strchr(path+1,'/');
+              return slash?(size_t)(slash-(path+1)):0;
+          }
+
+          static void sg013AddGroup(const char* path)
+          {
+              size_t n=sg013TopLength(path);
+              if(!n)return;
+              for(unsigned i=0;i<sg013GroupCount;++i)
+                  if(strlen(sg013Groups[i])==n&&sg013EqualN(sg013Groups[i],path+1,n))return;
+              if(sg013GroupCount>=SG_GROUP_MAX){sg013GroupsLimited=true;return;}
+              memcpy(sg013Groups[sg013GroupCount],path+1,n);
+              sg013Groups[sg013GroupCount++][n]=0;
+          }
+
+          static const char* sg013GroupName(unsigned g)
+          {
+              if(g==0)return "All";
+              if(g==1)return "(root)";
+              return g-2<sg013GroupCount?sg013Groups[g-2]:"Unknown";
+          }
+
+          static bool sg013Matches(const char* path,const SG013_Filter* f)
+          {
+              size_t n=sg013TopLength(path);
+              if(f->group==1&&n)return false;
+              if(f->group>=2){
+                  if(f->group-2>=sg013GroupCount)return false;
+                  const char* g=sg013Groups[f->group-2];
+                  if(strlen(g)!=n||!sg013EqualN(g,path+1,n))return false;
+              }
+              const char* leaf=strrchr(path,'/')+1;
+              unsigned char c=sg013Upper((unsigned char)leaf[0]);
+              unsigned initial=(c>='A'&&c<='Z')?c-'A'+1:27;
+              return (!f->initial||f->initial==initial)&&sg013ContainsFold(leaf,f->query);
+          }
+
+          static void sg013Progress(const char* what)
+          {
+              Draw_Lock();Draw_ClearFramebuffer();
+              Draw_DrawString(10,10,COLOR_TITLE,"Stargate MultiROM 013");
+              Draw_DrawString(10,48,COLOR_WHITE,what);
+              Draw_DrawString(10,75,COLOR_WHITE,"Reading catalogue on console SD.");
+              Draw_FlushFramebuffer();Draw_Unlock();
+          }
+
+          static Result sg013Index(const SG013_Filter* filter,bool collectGroups,
+                                   unsigned* matched,unsigned* valid,unsigned* skipped)
+          {
+              *matched=*valid=*skipped=0;
+              if(collectGroups){sg013GroupCount=0;sg013GroupsLimited=false;}
+              sg013Seek(0);
+              char path[SG_PATH_MAX+2];u32 offset;int line;
+              while((line=sg013Line(path,&offset))>0){
+                  if(menuShouldExit)return (Result)-14;
+                  if(line!=1){++*skipped;continue;}
+                  if(++*valid>SG_MAX_ENTRIES)return (Result)-11;
+                  if(collectGroups)sg013AddGroup(path);
+                  if(!sg013Matches(path,filter))continue;
+                  if((*matched%SG_PAGE_ROWS)==0)sg013PageOffsets[*matched/SG_PAGE_ROWS]=offset;
+                  ++*matched;
+              }
+              return line<0?sg013Cat.error:0;
+          }
+
+          static Result sg013LoadPage(unsigned page,unsigned matched,const SG013_Filter* filter)
+          {
+              memset(sg013Page,0,sizeof(sg013Page));
+              unsigned start=page*SG_PAGE_ROWS;
+              if(!matched||start>=matched)return 0;
+              sg013Seek(sg013PageOffsets[page]);
+              unsigned want=matched-start;
+              if(want>SG_PAGE_ROWS)want=SG_PAGE_ROWS;
+              char path[SG_PATH_MAX+2];u32 offset;int line;unsigned got=0;
+              while(got<want&&(line=sg013Line(path,&offset))>0){
+                  if(line==1&&sg013Matches(path,filter))strcpy(sg013Page[got++],path);
+              }
+              if(got!=want)return R_FAILED(sg013Cat.error)?sg013Cat.error:(Result)-12;
+              return 0;
+          }
+
+          static void sg013DrawInitial(unsigned initial,char out[5])
+          {
+              if(!initial)strcpy(out,"All");
+              else {out[0]=initial==27?'#':(char)('A'+initial-1);out[1]=0;}
+          }
+
+          static void sg013SearchKeyboard(char query[SG_SEARCH_MAX+1])
+          {
+              static const char keys[]="ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 -'.";
+              const unsigned n=(unsigned)strlen(keys);
+              unsigned k=0;
+              while(!menuShouldExit){
+                  Draw_Lock();Draw_ClearFramebuffer();
+                  Draw_DrawString(10,10,COLOR_TITLE,"Search by file name");
+                  Draw_DrawFormattedString(10,33,COLOR_WHITE,"%.31s_",query);
+                  for(unsigned i=0;i<n;++i){
+                      unsigned x=12+(i%8)*38,y=57+(i/8)*22;
+                      char label[6];snprintf(label,sizeof(label),"%c%s",i==k?'>':' ',keys[i]==' '?"SP":(char[2]){keys[i],0});
+                      Draw_DrawString(x,y,i==k?COLOR_TITLE:COLOR_WHITE,label);
+                  }
+                  Draw_DrawString(10,178,COLOR_WHITE,"D-pad: choose   A: add");
+                  Draw_DrawString(10,198,COLOR_WHITE,"X: erase   Y: clear");
+                  Draw_DrawString(10,220,COLOR_WHITE,"B: done     L+R: screenshot");
+                  Draw_FlushFramebuffer();Draw_Unlock();
+                  u32 key=waitInputWithTimeout(1000);
+                  if(menuShouldExit||key&KEY_B)break;
+                  if(key&KEY_LEFT)k=(k+n-1)%n;
+                  else if(key&KEY_RIGHT)k=(k+1)%n;
+                  else if(key&KEY_UP)k=(k+n-8)%n;
+                  else if(key&KEY_DOWN)k=(k+8)%n;
+                  else if(key&KEY_X){size_t len=strlen(query);if(len)query[len-1]=0;}
+                  else if(key&KEY_Y)query[0]=0;
+                  else if(key&KEY_A){size_t len=strlen(query);if(len<SG_SEARCH_MAX){query[len]=keys[k];query[len+1]=0;}}
+              }
+          }
+
+          static bool sg013FilterMenu(SG013_Filter* f)
+          {
+              SG013_Filter draft=*f;
+              unsigned field=0;
+              while(!menuShouldExit){
+                  char initial[5];sg013DrawInitial(draft.initial,initial);
+                  Draw_Lock();Draw_ClearFramebuffer();
+                  Draw_DrawString(10,10,COLOR_TITLE,"Catalogue filters");
+                  Draw_DrawFormattedString(10,42,COLOR_WHITE,"%c Folder: %.28s",field==0?'>':' ',sg013GroupName(draft.group));
+                  Draw_DrawFormattedString(10,70,COLOR_WHITE,"%c Initial: %s",field==1?'>':' ',initial);
+                  Draw_DrawFormattedString(10,98,COLOR_WHITE,"Search: %.31s",draft.query);
+                  if(sg013GroupsLimited)Draw_DrawString(10,120,COLOR_WHITE,"More folders: All includes them.");
+                  Draw_DrawString(10,144,COLOR_WHITE,"Up/Down: field  Left/Right: change");
+                  Draw_DrawString(10,163,COLOR_WHITE,"X: edit search   Y: clear filters");
+                  Draw_DrawString(10,183,COLOR_WHITE,"A: apply   B: cancel");
+                  Draw_DrawString(10,220,COLOR_WHITE,"L+R: screenshot");
+                  Draw_FlushFramebuffer();Draw_Unlock();
+                  u32 key=waitInputWithTimeout(1000);
+                  if(menuShouldExit||key&KEY_B)return false;
+                  if(key&KEY_A){*f=draft;return true;}
+                  if(key&KEY_Y){draft=(SG013_Filter){0};continue;}
+                  if(key&KEY_X){sg013SearchKeyboard(draft.query);continue;}
+                  if(key&(KEY_UP|KEY_DOWN)){field=1-field;continue;}
+                  if(key&(KEY_LEFT|KEY_RIGHT)){
+                      unsigned* p=field==0?&draft.group:&draft.initial;
+                      unsigned n=field==0?sg013GroupCount+2:28;
+                      *p=(*p+n+((key&KEY_RIGHT)?1u:n-1u))%n;
+                  }
+              }
+              return false;
+          }
+
+          static Result sgSavePreview(const char *path)
+          {
+              FS_Archive archive;
+              Handle file = 0;
+              char data[SG_PATH_MAX + 2];
+              int n = snprintf(data, sizeof(data), "%s\n", path);
+              if (n <= 0 || n >= (int)sizeof(data)) return -5;
+              Result r = FSUSER_OpenArchive(&archive, ARCHIVE_SDMC, fsMakePath(PATH_EMPTY, ""));
+              if (R_FAILED(r)) return r;
+              r = FSUSER_OpenFile(&file, archive, fsMakePath(PATH_ASCII, SG_PREVIEW),
+                                  FS_OPEN_WRITE | FS_OPEN_CREATE, 0);
+              if (R_SUCCEEDED(r)) {
+                  u32 written = 0;
+                  r = FSFILE_SetSize(file, (u64)n);
+                  if (R_SUCCEEDED(r)) {
+                      r = FSFILE_Write(file, &written, 0, data, (u32)n, FS_WRITE_FLUSH);
+                      if (R_SUCCEEDED(r) && written != (u32)n) r = -6;
+                  }
+                  Result closeResult = FSFILE_Close(file);
+                  if (R_SUCCEEDED(r) && R_FAILED(closeResult)) r = closeResult;
+              }
+              FSUSER_CloseArchive(archive);
+              return r;
+          }
+          
+          static void sgDrawPath(const char *path, unsigned y)
+          {
+              char line[39];
+              size_t len = strlen(path);
+              for (size_t i = 0; i < len; i += 38) {
+                  size_t n = len - i;
+                  if (n > 38) n = 38;
+                  memcpy(line, path + i, n);
+                  line[n] = '\0';
+                  Draw_DrawString(10, y, COLOR_WHITE, line);
+                  y += 13;
+              }
+          }
+          
+          // HOME 013: manual transition observation only. No slot power or mode changes.
+          // Display the current synchronous query before submitting it, so a stalled
+          // service call can be distinguished from an unchanged completed result.
+          typedef struct {
+              Result insertedResult, powerResult, typeResult;
+              bool inserted, powered, typeKnown, typeQueried;
+              FS_CardType type;
+          } SG013_SlotState;
+
+          static struct {
+              unsigned readsStarted, readsCompleted;
+              bool hasReference;
+              unsigned referenceRead;
+              SG013_SlotState reference;
+          } sg013Session;
+
+          static const char *sg013TypeName(const SG013_SlotState *s)
+          {
+              if (!s->typeKnown) return "Unknown";
+              if (s->type == CARD_CTR) return "CTR (3DS)";
+              if (s->type == CARD_TWL) return "TWL (DS)";
+              return "Other";
+          }
+
+          static void sg013DrawProgress(const char *title, const char *stage)
+          {
+              Draw_Lock();
+              Draw_ClearFramebuffer();
+              Draw_DrawString(10, 10, COLOR_TITLE, title);
+              Draw_DrawFormattedString(10, 38, COLOR_WHITE, "Read #%u in progress", sg013Session.readsStarted);
+              Draw_DrawString(10, 64, COLOR_WHITE, stage);
+              Draw_DrawFormattedString(10, 104, COLOR_WHITE, "Completed reads: %u", sg013Session.readsCompleted);
+              Draw_DrawString(10, 130, COLOR_WHITE, "Waiting for system service.");
+              Draw_DrawString(10, 155, COLOR_WHITE, "No slot power changes are requested.");
+              Draw_FlushFramebuffer();
+              Draw_Unlock();
+          }
+
+          static SG013_SlotState sg013ReadSlot(const char *title)
+          {
+              SG013_SlotState s = {0};
+              s.typeResult = (Result)-1;
+              ++sg013Session.readsStarted;
+              sg013DrawProgress(title, "1/3: CardSlotIsInserted");
+              s.insertedResult = FSUSER_CardSlotIsInserted(&s.inserted);
+              sg013DrawProgress(title, "2/3: CardSlotGetCardIFPowerStatus");
+              s.powerResult = FSUSER_CardSlotGetCardIFPowerStatus(&s.powered);
+              if (R_SUCCEEDED(s.insertedResult) && s.inserted &&
+                  R_SUCCEEDED(s.powerResult) && s.powered) {
+                  sg013DrawProgress(title, "3/3: GetCardType");
+                  s.typeQueried = true;
+                  s.typeResult = FSUSER_GetCardType(&s.type);
+                  s.typeKnown = R_SUCCEEDED(s.typeResult);
+              }
+              ++sg013Session.readsCompleted;
+              return s;
+          }
+
+          static void sg013DrawStatus(const SG013_SlotState *s)
+          {
+              Draw_DrawFormattedString(10, 28, COLOR_TITLE, "Read #%u completed", sg013Session.readsCompleted);
+              Draw_DrawFormattedString(10, 47, COLOR_WHITE, "Current: %s", sg013TypeName(s));
+              Draw_DrawFormattedString(10, 62, COLOR_WHITE, "Inserted: %-3s (%08lx)",
+                  R_FAILED(s->insertedResult) ? "?" : (s->inserted ? "yes" : "no"),
+                  (unsigned long)(u32)s->insertedResult);
+              Draw_DrawFormattedString(10, 77, COLOR_WHITE, "Power:    %-3s (%08lx)",
+                  R_FAILED(s->powerResult) ? "?" : (s->powered ? "on" : "off"),
+                  (unsigned long)(u32)s->powerResult);
+              if (s->typeQueried)
+                  Draw_DrawFormattedString(10, 92, COLOR_WHITE, "Type result: %08lx", (unsigned long)(u32)s->typeResult);
+              else
+                  Draw_DrawString(10, 92, COLOR_WHITE, "Type result: not queried");
+              if (sg013Session.hasReference) {
+                  const SG013_SlotState *r = &sg013Session.reference;
+                  Draw_DrawFormattedString(10, 115, COLOR_WHITE, "Reference #%u: %s",
+                      sg013Session.referenceRead, sg013TypeName(r));
+                  if (r->typeQueried)
+                      Draw_DrawFormattedString(10, 130, COLOR_WHITE, "Ref. type result: %08lx", (unsigned long)(u32)r->typeResult);
+                  else
+                      Draw_DrawString(10, 130, COLOR_WHITE, "Ref. type result: not queried");
+              } else {
+                  Draw_DrawString(10, 115, COLOR_WHITE, "Reference: none");
+              }
+              Draw_DrawString(10, 151, COLOR_WHITE, "Y: inspect card title metadata");
+              Draw_DrawString(10, 174, COLOR_WHITE, "A: mark current as reference");
+              Draw_DrawString(10, 194, COLOR_WHITE, "X: read again    B: return");
+              Draw_DrawString(10, 220, COLOR_WHITE, "L+R: screenshot");
+          }
+
+          // HOME 013: query supported title metadata only. No raw gamecard access,
+          // cartridge power changes, custom protocol, save-data access or privilege changes.
+          #define SG013_META_LIMIT 4u
+
+          typedef struct {
+              SG013_SlotState slot;
+              bool amAttempted, countAttempted, listAttempted, headerAttempted;
+              Result amResult, countResult, listResult, headerResult;
+              u32 count, listed;
+              u64 ids[SG013_META_LIMIT];
+              char gameCode[5];
+              const char* headerNote;
+          } SG013_Metadata;
+
+          static void sg013MetadataProgress(const char* stage)
+          {
+              Draw_Lock();
+              Draw_ClearFramebuffer();
+              Draw_DrawString(10, 10, COLOR_TITLE, "Stargate Card Metadata 013");
+              Draw_DrawString(10, 48, COLOR_WHITE, stage);
+              Draw_DrawString(10, 88, COLOR_WHITE, "Waiting for system service.");
+              Draw_DrawString(10, 114, COLOR_WHITE, "Read-only metadata query.");
+              Draw_FlushFramebuffer();
+              Draw_Unlock();
+          }
+
+          static void sg013ReadDirectLegacy(SG013_Metadata *m)
+          {
+              // A single read-only experiment: libctru documents the legacy-header
+              // API and game-card medium, but does not document title ID zero as
+              // a wildcard. Do not assume it works, derive an ID or try other IDs.
+              // On error report the result; neither retry automatically nor request
+              // any additional privilege or raw card operation.
+              u8 header[0x3B4] = {0};
+              sg013MetadataProgress("FS: legacy header, title ID 0");
+              m->headerAttempted = true;
+              m->headerResult = FSUSER_GetLegacyRomHeader(MEDIATYPE_GAME_CARD, 0, header);
+              if (R_SUCCEEDED(m->headerResult)) {
+                  for (unsigned i=0; i<4; ++i) {
+                      unsigned char c=header[0x0C+i];
+                      m->gameCode[i] = ((c>='A' && c<='Z') || (c>='0' && c<='9')) ? (char)c : '?';
+                  }
+                  m->gameCode[4]=0;
+                  m->headerNote = "Legacy metadata returned.";
+              } else {
+                  m->headerNote = "Direct header query failed.";
+              }
+          }
+
+          static SG013_Metadata sg013ReadMetadata(void)
+          {
+              SG013_Metadata m = {0};
+              m.slot = sg013ReadSlot("Stargate Card Metadata 013");
+              m.headerNote = "No identified card.";
+              if (!m.slot.typeKnown || (m.slot.type!=CARD_CTR && m.slot.type!=CARD_TWL))
+                  return m;
+
+              if (m.slot.type==CARD_TWL) {
+                  sg013ReadDirectLegacy(&m);
+                  return m; // Do not enumerate AM titles for TWL again.
+              }
+
+              m.headerNote = "CTR: legacy header not requested.";
+              sg013MetadataProgress("AM: initialize service");
+              m.amAttempted = true;
+              m.amResult = amInit();
+              if (R_FAILED(m.amResult)) {
+                  m.headerNote = "AM unavailable.";
+                  return m;
+              }
+              sg013MetadataProgress("AM: count game-card titles");
+              m.countAttempted = true;
+              m.countResult = AM_GetTitleCount(MEDIATYPE_GAME_CARD, &m.count);
+              if (R_FAILED(m.countResult)) {
+                  m.count=0; // output values on failure are not usable
+              } else if (m.count>0 && m.count<=SG013_META_LIMIT) {
+                  sg013MetadataProgress("AM: list game-card title IDs");
+                  m.listAttempted = true;
+                  m.listResult = AM_GetTitleList(&m.listed, MEDIATYPE_GAME_CARD, m.count, m.ids);
+                  if (R_FAILED(m.listResult) || m.listed>m.count || m.listed>SG013_META_LIMIT) {
+                      m.listed=0;
+                      memset(m.ids,0,sizeof(m.ids));
+                  }
+              }
+              amExit(); // balance successful amInit in every path
+              return m;
+          }
+
+          static void sg013DrawMetadata(const SG013_Metadata* m)
+          {
+              Draw_DrawString(10, 10, COLOR_TITLE, "Stargate Card Metadata 013");
+              Draw_DrawFormattedString(10, 29, COLOR_WHITE, "Slot: %s", sg013TypeName(&m->slot));
+              if (m->amAttempted)
+                  Draw_DrawFormattedString(10, 45, COLOR_WHITE, "AM init: %08lx", (unsigned long)(u32)m->amResult);
+              else Draw_DrawString(10, 45, COLOR_WHITE, "AM init: not queried");
+              if (m->countAttempted) {
+                  if (R_SUCCEEDED(m->countResult))
+                      Draw_DrawFormattedString(10, 60, COLOR_WHITE, "Count: %lu (%08lx)",
+                          (unsigned long)m->count, (unsigned long)(u32)m->countResult);
+                  else Draw_DrawFormattedString(10, 60, COLOR_WHITE, "Count: unavailable (%08lx)",
+                      (unsigned long)(u32)m->countResult);
+              } else Draw_DrawString(10, 60, COLOR_WHITE, "Count: not queried");
+              if (m->listAttempted) {
+                  if (R_SUCCEEDED(m->listResult) && m->listed>0 && m->listed<=m->count && m->listed<=SG013_META_LIMIT)
+                      Draw_DrawFormattedString(10, 75, COLOR_WHITE, "Listed: %lu (%08lx)",
+                          (unsigned long)m->listed, (unsigned long)(u32)m->listResult);
+                  else Draw_DrawFormattedString(10, 75, COLOR_WHITE, "List: unavailable (%08lx)",
+                      (unsigned long)(u32)m->listResult);
+              } else Draw_DrawString(10, 75, COLOR_WHITE, "List: not queried");
+              if (m->headerAttempted)
+                  Draw_DrawString(10, 90, COLOR_WHITE, "Direct legacy query: ID 0 (test)");
+              else if (m->listAttempted && R_SUCCEEDED(m->listResult) &&
+                       m->listed>0 && m->listed<=m->count && m->listed<=SG013_META_LIMIT)
+                  Draw_DrawFormattedString(10, 90, COLOR_WHITE, "Title #1: %08lx%08lx",
+                      (unsigned long)(u32)(m->ids[0]>>32), (unsigned long)(u32)m->ids[0]);
+              else Draw_DrawString(10, 90, COLOR_WHITE, "Title: unavailable");
+              if (m->headerAttempted) {
+                  Draw_DrawFormattedString(10, 105, COLOR_WHITE, "Legacy header: %08lx", (unsigned long)(u32)m->headerResult);
+                  if (R_SUCCEEDED(m->headerResult))
+                      Draw_DrawFormattedString(10, 120, COLOR_WHITE, "DS game code: %s", m->gameCode);
+              } else Draw_DrawString(10, 105, COLOR_WHITE, "Legacy header: not queried");
+              Draw_DrawString(10, 138, COLOR_WHITE, m->headerNote);
+              Draw_DrawString(10, 161, COLOR_WHITE, "Read only; no selection is applied.");
+              Draw_DrawString(10, 194, COLOR_WHITE, "X: query again   B: return");
+              Draw_DrawString(10, 220, COLOR_WHITE, "L+R: screenshot");
+          }
+
+          static void sg013MetadataMenu(void)
+          {
+              SG013_Metadata m=sg013ReadMetadata();
+              while (!menuShouldExit) {
+                  Draw_Lock();
+                  Draw_ClearFramebuffer();
+                  sg013DrawMetadata(&m);
+                  Draw_FlushFramebuffer();
+                  Draw_Unlock();
+                  u32 key=waitInputWithTimeout(1000);
+                  if (menuShouldExit || (key & KEY_B)) break;
+                  if (key & KEY_X) m=sg013ReadMetadata();
+              }
+          }
+
+          static void RosalinaMenu_StargateSlot013(void)
+          {
+              SG013_SlotState current = sg013ReadSlot("Stargate Slot Diagnostic 013");
+              while (!menuShouldExit) {
+                  Draw_Lock();
+                  Draw_ClearFramebuffer();
+                  Draw_DrawString(10, 10, COLOR_TITLE, "Stargate Slot Diagnostic 013");
+                  sg013DrawStatus(&current);
+                  Draw_FlushFramebuffer();
+                  Draw_Unlock();
+
+                  u32 key = waitInputWithTimeout(1000);
+                  if (menuShouldExit || (key & KEY_B)) break;
+                  if (key & KEY_X) {
+                      current = sg013ReadSlot("Stargate Slot Diagnostic 013");
+                  } else if (key & KEY_Y) {
+                      sg013MetadataMenu();
+                      if (!menuShouldExit) current = sg013ReadSlot("Stargate Slot Diagnostic 013");
+                  } else if (key & KEY_A) {
+                      sg013Session.reference = current;
+                      sg013Session.referenceRead = sg013Session.readsCompleted;
+                      sg013Session.hasReference = true;
+                  }
+              }
+          }
+
+          /* Read the small existing preview on the console SD, without modifying it.
+             It may be from an already applied or cancelled selection. */
+          static Result sg013LoadSavedPreview(char target[SG_PATH_MAX + 1])
+          {
+              target[0]=0;
+              FS_Archive archive;
+              Handle file=0;
+              Result r=FSUSER_OpenArchive(&archive,ARCHIVE_SDMC,fsMakePath(PATH_EMPTY,""));
+              if (R_FAILED(r)) return r;
+              r=FSUSER_OpenFile(&file,archive,fsMakePath(PATH_ASCII,SG_PREVIEW),FS_OPEN_READ,0);
+              if (R_SUCCEEDED(r)) {
+                  char raw[SG_PATH_MAX+2];
+                  u64 size=0;
+                  u32 got=0;
+                  r=FSFILE_GetSize(file,&size);
+                  if (R_SUCCEEDED(r) && (size<2 || size>sizeof(raw))) r=(Result)-7;
+                  if (R_SUCCEEDED(r)) {
+                      r=FSFILE_Read(file,&got,0,raw,(u32)size);
+                      if (R_SUCCEEDED(r) && (got!=size || raw[got-1]!='\n')) r=(Result)-8;
+                      if (R_SUCCEEDED(r)) {
+                          --got;
+                          if (got && raw[got-1]=='\r') --got;
+                          if (!got || got>SG_PATH_MAX || memchr(raw,0,got)) r=(Result)-9;
+                          else {
+                              memcpy(target,raw,got);
+                              target[got]=0;
+                              if (!sgValidPath(target)) { target[0]=0; r=(Result)-10; }
+                          }
+                      }
+                  }
+                  Result cr=FSFILE_Close(file);
+                  if (R_SUCCEEDED(r) && R_FAILED(cr)) r=cr;
+              }
+              FSUSER_CloseArchive(archive);
+              if (R_FAILED(r)) target[0]=0;
+              return r;
+          }
+
+          static SG013_Metadata sg013ReadSelectorStatus(void)
+          {
+              SG013_Metadata m={0};
+              m.slot=sg013ReadSlot("Stargate MultiROM 013");
+              if (m.slot.typeKnown && m.slot.type==CARD_TWL)
+                  sg013ReadDirectLegacy(&m);
+              return m;
+          }
+
+          static const char *sg013BridgeHint(const SG013_Metadata *m)
+          {
+              const SG013_SlotState *s=&m->slot;
+              if (!s->typeKnown) return "Unknown slot: recheck from HOME.";
+              if (s->type==CARD_CTR) return "For bridge: change to DS in HOME.";
+              if (s->type==CARD_TWL) {
+                  if (!m->headerAttempted || R_FAILED(m->headerResult)) return "DS header unverified: recheck.";
+                  if (!strcmp(m->gameCode,"ALXX")) return "ALXX matches; bridge revalidates.";
+                  return "Other DS game code: not ready.";
+              }
+              return "Unexpected card type: recheck.";
+          }
+
+          static void sg013DrawSelectorMode(const SG013_Metadata *m)
+          {
+              const SG013_SlotState *s=&m->slot;
+              const char *mode=sg013TypeName(s);
+              if (R_SUCCEEDED(s->insertedResult) && !s->inserted) mode="No card";
+              else if (R_SUCCEEDED(s->powerResult) && !s->powered) mode="Power off";
+              if (s->typeKnown && s->type==CARD_TWL) {
+                  if (m->headerAttempted && R_SUCCEEDED(m->headerResult))
+                      Draw_DrawFormattedString(10,28,COLOR_TITLE,"Slot: TWL %s | Read #%u",m->gameCode,sg013Session.readsCompleted);
+                  else
+                      Draw_DrawFormattedString(10,28,COLOR_TITLE,"Slot: TWL unverified | Read #%u",sg013Session.readsCompleted);
+              } else Draw_DrawFormattedString(10,28,COLOR_TITLE,"Slot: %s | Read #%u",mode,sg013Session.readsCompleted);
+          }
+
+          static void sg013CatalogError(Result r)
+          {
+              Draw_Lock();Draw_ClearFramebuffer();
+              Draw_DrawString(10,10,COLOR_TITLE,"Stargate MultiROM 013");
+              Draw_DrawString(10,38,COLOR_WHITE,"Catalogue could not be read.");
+              Draw_DrawString(10,56,COLOR_WHITE,SG_CATALOG);
+              Draw_DrawFormattedString(10,76,COLOR_WHITE,"Result: 0x%08lx",(unsigned long)(u32)r);
+              if(r==(Result)-2)Draw_DrawString(10,97,COLOR_WHITE,"Catalogue exceeds 4 MiB.");
+              else if(r==(Result)-11)Draw_DrawString(10,97,COLOR_WHITE,"More than 8192 valid entries.");
+              else if(r==(Result)-12)Draw_DrawString(10,97,COLOR_WHITE,"Page read incomplete; reopen.");
+              Draw_DrawString(10,200,COLOR_WHITE,"B: return");
+              Draw_FlushFramebuffer();Draw_Unlock();
+              while(!menuShouldExit&&!(waitInputWithTimeout(1000)&KEY_B)){}
+          }
+
+          static void RosalinaMenu_StargatePrototype(void)
+          {
+              SG013_Filter filter={0};
+              unsigned matched=0,valid=0,skipped=0,pos=0,page=0;
+              sg013Progress("Indexing catalogue...");
+              Result r=sg013OpenCatalog();
+              if(R_SUCCEEDED(r))r=sg013Index(&filter,true,&matched,&valid,&skipped);
+              if(R_SUCCEEDED(r))r=sg013LoadPage(0,matched,&filter);
+              if(R_FAILED(r)){
+                  sg013CloseCatalog();
+                  if(!menuShouldExit)sg013CatalogError(r);
+                  return;
+              }
+              SG013_Metadata current=sg013ReadSelectorStatus();
+              bool detail=false,saved=false,viewSaved=false;
+              char savedPath[SG_PATH_MAX+1]={0};
+              Result viewResult=0,saveResult=0;
+              while(!menuShouldExit){
+                  Draw_Lock();Draw_ClearFramebuffer();
+                  Draw_DrawString(10,10,COLOR_TITLE,"Stargate MultiROM 013");
+                  sg013DrawSelectorMode(&current);
+                  if(viewSaved){
+                      Draw_DrawString(10,46,COLOR_WHITE,R_SUCCEEDED(viewResult)?"Saved preview on console SD:":"No valid saved preview.");
+                      if(R_SUCCEEDED(viewResult))sgDrawPath(savedPath,63);
+                      else Draw_DrawFormattedString(10,66,COLOR_WHITE,"Result: 0x%08lx",(unsigned long)(u32)viewResult);
+                      Draw_DrawString(10,165,COLOR_WHITE,sg013BridgeHint(&current));
+                      Draw_DrawString(10,179,COLOR_WHITE,"May be from an earlier selection.");
+                      Draw_DrawString(10,200,COLOR_WHITE,"X: verify slot    B: return");
+                      Draw_DrawString(10,220,COLOR_WHITE,"L+R: screenshot");
+                  } else if(saved){
+                      Draw_DrawString(10,46,COLOR_WHITE,R_SUCCEEDED(saveResult)?"Selection preview saved.":"Could not save selection preview.");
+                      Draw_DrawFormattedString(10,60,COLOR_WHITE,"Result: 0x%08lx",(unsigned long)(u32)saveResult);
+                      sgDrawPath(sg013Page[pos%SG_PAGE_ROWS],75);
+                      if(R_SUCCEEDED(saveResult))Draw_DrawString(10,165,COLOR_WHITE,sg013BridgeHint(&current));
+                      Draw_DrawString(10,179,COLOR_WHITE,"Preview only; no card changes.");
+                      Draw_DrawString(10,200,COLOR_WHITE,"X: verify slot  B: return to list");
+                      Draw_DrawString(10,220,COLOR_WHITE,"L+R: screenshot");
+                  } else if(detail){
+                      Draw_DrawString(10,46,COLOR_WHITE,"Confirm selection preview:");
+                      sgDrawPath(sg013Page[pos%SG_PAGE_ROWS],63);
+                      Draw_DrawString(10,165,COLOR_WHITE,sg013BridgeHint(&current));
+                      Draw_DrawString(10,179,COLOR_WHITE,"A: save preview   B: cancel");
+                      Draw_DrawString(10,200,COLOR_WHITE,"X: verify slot");
+                      Draw_DrawString(10,220,COLOR_WHITE,"L+R: screenshot");
+                  } else {
+                      Draw_DrawFormattedString(10,43,COLOR_WHITE,"%u/%u Total:%u Skip:%u",matched?pos+1:0,matched,valid,skipped);
+                      if(!matched)Draw_DrawString(10,66,COLOR_WHITE,"No matching entries.");
+                      unsigned start=page*SG_PAGE_ROWS;
+                      for(unsigned i=0;i<SG_PAGE_ROWS&&start+i<matched;++i){
+                          const char* name=strrchr(sg013Page[i],'/')+1;
+                          char line[42];snprintf(line,sizeof(line),"%c %.37s",start+i==pos?'>':' ',name);
+                          Draw_DrawString(10,58+i*14,COLOR_WHITE,line);
+                      }
+                      char initial[5];sg013DrawInitial(filter.initial,initial);
+                      Draw_DrawFormattedString(10,168,COLOR_WHITE,"%.14s | %s | %.14s",sg013GroupName(filter.group),initial,filter.query[0]?filter.query:"No search");
+                      Draw_DrawString(10,184,COLOR_WHITE,"D-pad browse/page | SELECT filters");
+                      Draw_DrawString(10,202,COLOR_WHITE,"A: details X: verify Y: saved");
+                      Draw_DrawString(10,220,COLOR_WHITE,"B: return    L+R: screenshot");
+                  }
+                  Draw_FlushFramebuffer();Draw_Unlock();
+                  u32 key=waitInputWithTimeout(1000);
+                  if(menuShouldExit)break;
+                  if(key&KEY_X){current=sg013ReadSelectorStatus();continue;}
+                  if(viewSaved){
+                      if(key&KEY_B)viewSaved=false;
+                      else if(key&KEY_Y)viewResult=sg013LoadSavedPreview(savedPath);
+                  } else if(saved){
+                      if(key&KEY_B)saved=detail=false;
+                  } else if(detail){
+                      if(key&KEY_B)detail=false;
+                      else if(key&KEY_A){
+                          saveResult=sgSavePreview(sg013Page[pos%SG_PAGE_ROWS]);saved=true;
+                      }
+                  } else {
+                      if(key&KEY_B)break;
+                      if(key&KEY_SELECT){
+                          if(sg013FilterMenu(&filter)){
+                              sg013Progress("Applying filters...");
+                              pos=page=0;
+                              r=sg013Index(&filter,false,&matched,&valid,&skipped);
+                              if(R_SUCCEEDED(r))r=sg013LoadPage(0,matched,&filter);
+                              if(R_FAILED(r))break;
+                          }
+                          continue;
+                      }
+                      if(key&KEY_Y){
+                          viewResult=sg013LoadSavedPreview(savedPath);viewSaved=true;
+                      } else if(matched){
+                          if(key&KEY_A)detail=true;
+                          else if(key&KEY_DOWN)pos=(pos+1)%matched;
+                          else if(key&KEY_UP)pos=(pos+matched-1)%matched;
+                          else if(key&KEY_RIGHT)pos=pos+SG_PAGE_ROWS<matched?pos+SG_PAGE_ROWS:matched-1;
+                          else if(key&KEY_LEFT)pos=pos>=SG_PAGE_ROWS?pos-SG_PAGE_ROWS:0;
+                          unsigned nextPage=pos/SG_PAGE_ROWS;
+                          if(nextPage!=page){
+                              page=nextPage;
+                              r=sg013LoadPage(page,matched,&filter);
+                              if(R_FAILED(r))break;
+                          }
+                      }
+                  }
+              }
+              sg013CloseCatalog();
+              if(R_FAILED(r)&&!menuShouldExit)sg013CatalogError(r);
+          }
+          C_SOURCE
+          python3 - <<'PY_PATCH'
+          from pathlib import Path
+          import re
+          path = Path('sysmodules/rosalina/source/menus.c')
+          src = path.read_text()
+          pattern = r'\bMenu\s+rosalinaMenu\s*=\s*\{'
+          matches = list(re.finditer(pattern, src))
+          assert len(matches) == 1, 'Rosalina root menu not found exactly once.'
+          root = matches[0].start()
+          anchor = re.search(r'\{\s*"Take screenshot"\s*,\s*METHOD\s*,', src[root:])
+          assert anchor, 'Expected menu item not found; stopping without patch.'
+          idx = root + anchor.start()
+          item = ('{ "Stargate MultiROM...", METHOD, .method = &RosalinaMenu_StargatePrototype },\n    '
+                  '{ "Stargate Slot Diagnostic...", METHOD, .method = &RosalinaMenu_StargateSlot013 },\n    ')
+          src = src[:idx] + item + src[idx:]
+          extra = Path('/tmp/stargate-selector.c').read_text()
+          src = src[:root] + extra + '\n' + src[root:]
+          # Correct the native menu screenshot header/data offset (64 bytes).
+          # Restrict this change to the self-screenshot helper.
+          start = src.index('static Result menuWriteSelfScreenshot(')
+          stop = src.index('void menuTakeSelfScreenshot(', start)
+          helper = src[start:stop]
+          helper, changed = re.subn(r'\b54\b', '64', helper)
+          assert changed == 3, f'Unexpected screenshot helper layout: {changed} offsets'
+          src = src[:start] + helper + src[stop:]
+          path.write_text(src)
+
+          # Enable upstream's optional screenshot-of-Rosalina feature.
+          # Restrict the shoulder chord to an active menu on New-model hardware.
+          menu_path = Path('sysmodules/rosalina/source/menu.c')
+          menu_src = menu_path.read_text()
+          macro = r'(?m)^([ \t]*)//[ \t]*(#define[ \t]+ROSALINA_MENU_SELF_SCREENSHOT\b[^\n]*)$'
+          menu_src, n = re.subn(macro, r'\1\2', menu_src)
+          assert n == 1, 'Expected one disabled native screenshot feature.'
+          ref_decl = 'static s32 menuRefCount = 0;'
+          hook = 'void scanInputHook(void)'
+          assert menu_src.count(ref_decl) == 1 and menu_src.count(hook) == 1
+          # Move the existing definition earlier so the input hook can guard the capture.
+          menu_src = menu_src.replace(ref_decl, '', 1)
+          menu_src = menu_src.replace(hook, ref_decl + '\n\n' + hook, 1)
+          old_combo = 'KEY_L | KEY_DUP | KEY_SELECT'
+          assert menu_src.count(old_combo) == 1, 'Unexpected native screenshot chord.'
+          menu_src = menu_src.replace(old_combo, 'KEY_L | KEY_R', 1)
+          old_condition = 'if ((hidKeysHeld() & selfScreenshotCombo) == selfScreenshotCombo && (hidKeysDown() & selfScreenshotCombo) != 0)'
+          new_condition = 'if (isN3DS && menuRefCount > 0 && !menuShouldExit &&\n        (hidKeysHeld() & selfScreenshotCombo) == selfScreenshotCombo && (hidKeysDown() & selfScreenshotCombo) != 0)'
+          assert menu_src.count(old_condition) == 1, 'Unexpected native screenshot input hook.'
+          menu_src = menu_src.replace(old_condition, new_condition, 1)
+          menu_path.write_text(menu_src)
+          PY_PATCH
+          git diff --check
+          git diff
+      - name: Build Luma3DS (SD-only experiment)
+        working-directory: luma
+        run: |
+          make -j2
+          mkdir -p ../artifact
+          if [ -f out/boot.firm ]; then
+            cp out/boot.firm ../artifact/boot.firm
+          elif [ -f boot.firm ]; then
+            cp boot.firm ../artifact/boot.firm
+          else
+            echo 'boot.firm not found'; exit 1
+          fi
+          git diff > ../artifact/source-change.patch
+          git rev-parse HEAD > ../artifact/upstream-commit.txt
+          # Preserve tracked license notices without assuming a particular filename.
+          python3 - <<'PY_LICENSE'
+          from pathlib import Path
+          import shutil
+          import subprocess
+          paths = subprocess.check_output(['git', 'ls-files', '-z']).split(b'\0')
+          found = 0
+          for raw in paths:
+              if not raw:
+                  continue
+              path = Path(raw.decode('utf-8', errors='surrogateescape'))
+              if path.name.lower().startswith(('license', 'copying')) and path.is_file():
+                  dest = Path('../artifact/licenses') / path
+                  dest.parent.mkdir(parents=True, exist_ok=True)
+                  shutil.copy2(path, dest)
+                  found += 1
+          print(f'License notices copied: {found}')
+          if not found:
+              print('Warning: no LICENSE/COPYING file found; see upstream commit and source patch.')
+          PY_LICENSE
+          cd ../artifact
+          sha256sum boot.firm > SHA256SUMS.txt
+          printf '%s\n' '/3d mahjongg.3ds' '/OTRO.3ds' > stargate-catalog-example.txt
+      - name: Upload experimental build
+        uses: actions/upload-artifact@v4
+        with:
+          name: StargateMultiROM-HOME-013-Luma
+          path: artifact/
+          if-no-files-found: error
